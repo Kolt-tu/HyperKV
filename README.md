@@ -6,6 +6,11 @@
 
 ```bash
 git clone http://gitlab.0voice.com/tulongqing/kvstore.git
+cd kvstore
+git submodule update --init --recursive
+cd submodule
+make
+cd ..
 ```
 
 ### 1.2 编译项目
