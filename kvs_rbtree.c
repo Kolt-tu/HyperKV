@@ -362,7 +362,8 @@ void kvs_rbtree_destory(kvs_rbtree_t *elm){
 int kvs_rbtree_set(kvs_rbtree_t *elm, char *key,char *value){
 
 	if(elm == NULL ||key == NULL ||value == NULL) return -1;
-
+    char *str = kvs_rbtree_get(elm,key);
+    if(str != NULL) return 1;
 	rbtree_node *node = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
 	node->key = kvs_malloc(strlen(key) + 1);
 	if (node->key == NULL) return -2;

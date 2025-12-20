@@ -14,7 +14,7 @@
 #include "mempool.h"
 #include "masterserver.h"
 #include <unistd.h>  // 用于 fsync、fileno 等函数
-
+#include <ctype.h>  //isspace清洗命令行尾空白
 int kvs_protocol(char *msg,int length,char *response);
 
 #define REACTOR_MAIN    1
@@ -29,10 +29,11 @@ int kvs_protocol(char *msg,int length,char *response);
 
 #define SNAPSHOT_RES     1
 #define JOURNAL_RES      1
-// Chunked value storage configuration
+// 
 #define CHUNK_SIZE       512
 #define MAX_MULTI_CMDS   64
-#define MAX_MULTI_LINE   64
+#define MAX_MULTI_LINE   64  // 单条命令最大长度
+
 
 void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);
@@ -43,7 +44,7 @@ typedef struct kvs_array_item_s{
     char *value;
 }kvs_array_item_t;
 
-#define KVS_ARRAY_SIZE    1024
+#define KVS_ARRAY_SIZE    100010
 typedef struct kvs_array_s{
     kvs_array_item_t *table;
     int idx;
@@ -103,7 +104,7 @@ int kvs_rbtree_exist(kvs_rbtree_t *elm, char *key);
 //hash
 #if ENABLE_RBTREE
 #define MAX_KEY_LEN   		128
-#define MAX_VALUE_LEN 		512
+#define MAX_VALUE_LEN 		100010
 #define MAX_TABLE_SIZE		1024
 #define ENABLE_KEY_POINTER   1
 

@@ -210,9 +210,7 @@ void journal_init(){
 // Append operation to journal with proper escaping for special characters
 void journal_append(const char *op,const char *key,const char *value){
    if(!journal_fp) journal_init();
-
    if(!key || key[0] == '\0') return ;
-
    if(value){
       fprintf(journal_fp, "%s %s %s\n", op, key, value);
    }else{
@@ -350,9 +348,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
    switch(cmd){
 #if ENABLE_ARRAY
     case KVS_CMD_SET:
-         //kv_ret = kvs_array_set(&global_array ,key, value);
-         //journal_append("SET", key, value);
-         kv_ret = save_chunked_value(key, value);
+         kv_ret = kvs_array_set(&global_array ,key, value);
+         journal_append("SET", key, value);
+         //kv_ret = save_chunked_value(key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -362,7 +360,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          }
          break;
     case KVS_CMD_GET:
-        result = load_chunked_value(key);
+        result = kvs_array_get(&global_array ,key);
          if (result == NULL){
             ret=sprintf(response,"NO EXIST\r\n");
          } else {
@@ -383,7 +381,6 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
     case KVS_CMD_MOD:
          kv_ret = kvs_array_mod(&global_array, key, value);
          journal_append("MOD", key, value);
-         
          if (kv_ret < 0) {
              ret = sprintf(response, "ERROR\r\n");
          } else if (kv_ret == 0) {
@@ -405,6 +402,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_RBTREE
     case KVS_CMD_RSET:
          kv_ret = kvs_rbtree_set(&global_rbtree ,key, value);
+         journal_append("RSET", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -423,6 +421,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_RDEL:
          kv_ret = kvs_rbtree_del(&global_rbtree ,key);
+         journal_append("RDEL", key, NULL);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -433,6 +432,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_RMOD:
          kv_ret = kvs_rbtree_mod(&global_rbtree, key, value);
+         journal_append("RMOD", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -454,6 +454,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_HASH
     case KVS_CMD_HSET:
          kv_ret = kvs_hash_set(&global_hash ,key, value);
+         journal_append("HSET", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -474,6 +475,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          }
     case KVS_CMD_HDEL:
          kv_ret = kvs_hash_del(&global_hash ,key);
+         journal_append("HDEL", key, NULL);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -484,6 +486,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_HMOD:
          kv_ret = kvs_hash_mod(&global_hash, key, value);
+         journal_append("HMOD", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -505,6 +508,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_SKIPTABLE
     case KVS_CMD_SSET:
          kv_ret = kvs_skiptable_set(&global_skiptable ,key, value);
+         journal_append("SSET", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -525,6 +529,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          }
     case KVS_CMD_SDEL:
          kv_ret = kvs_skiptable_del(&global_skiptable ,key);
+         journal_append("SDEL", key, NULL);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -535,6 +540,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_SMOD:
          kv_ret = kvs_skiptable_mod(&global_skiptable, key, value);
+         journal_append("SMOD", key, value);
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -580,118 +586,108 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
    return ret;
 }
    /**
- * 解析并执行 MULTI 块
- *
- * 客户端输入格式：
- * MULTI
  * SET K1 V1
  * GET K1
  * MOD K1 V2
  * EXIST K1
  * DEL K1
  * GET K1
- * END
- *
- * - MULTI 行必须位于首行
- * - END 表示 MULTI 结束
  */
-static int kvs_handle_multi(char *msg,int length, char *response) {
-    if(!msg || !response|| !length) return -1;
-    
-    // 跳过标识符 MULTI，从第二行开始解析
-    
+int kvs_protocol(char *msg, int length, char *response) {
+    if (!msg || !response || length <= 0) {
+        return -1;
+    }
+
     const char *p = msg;
-    while(*p && *p != '\n') p++; // 跳到首行结尾
-    if(*p == '\n') p++; // 移到第二行
-    
+    const char *msg_end = msg + length; 
+
     char cmds[MAX_MULTI_CMDS][MAX_MULTI_LINE];
     int cmd_count = 0;
-    
-    // --- Step 1: 逐行读取直到 END 或文件结束 ---
-    while(*p && cmd_count < MAX_MULTI_CMDS) {
-        // 读到 END 即停止
-        if(strncmp(p, "END", 3) == 0) break;
- 
+
+    while (p < msg_end && cmd_count < MAX_MULTI_CMDS) {
         int len = 0;
-        // 读取单行命令
-        while(*p && *p != '\n' && len < MAX_MULTI_LINE - 1) {
-            cmds[cmd_count][len++] = *p++;
+
+        while (p < msg_end && *p != '\n' && len < MAX_MULTI_LINE - 1) {
+            if (*p != '\r') {
+                cmds[cmd_count][len++] = *p;
+            }
+            p++;
         }
- 
-        // 去除行尾多余字符
-        while(len > 0 && (cmds[cmd_count][len - 1] == '\r' || cmds[cmd_count][len - 1] == ' ')) {
+
+        // 跳过换行符\n（若存在）
+        if (p < msg_end && *p == '\n') {
+            p++;
+        }
+
+        // 清洗行尾空白（空格、制表符等）
+        while (len > 0 && isspace((unsigned char)cmds[cmd_count][len - 1])) {
             len--;
         }
- 
-        cmds[cmd_count][len] = '\0';  // 结束符
- 
-        if(*p == '\n') p++;           // 跳过换行
-        if(len == 0) continue;        // 空行跳过
- 
-        cmd_count++;
-    }
- 
-    // --- Step 2: 空块检测 ---
-    if(cmd_count == 0) {
-        return sprintf(response, "ERROR empty MULTI\r\n");
-    }
- 
-    // --- Step 3: 逐条执行 ---
-    char result_buf[8192];
-    result_buf[0] = '\0';
-    char single_resp[512];
- 
-    for(int i = 0; i < cmd_count; ++i) {
-        char *sub_tokens[KVS_MAX_TOKENS] = {0};
-        char line_copy[MAX_MULTI_LINE];
-        strncpy(line_copy, cmds[i], sizeof(line_copy));
- 
-        // 调用已有分词逻辑
-        int sub_count = kvs_split_tokens(line_copy, sub_tokens);
-        if(sub_count <= 0) {
-            snprintf(result_buf + strlen(result_buf),
-                     sizeof(result_buf) - strlen(result_buf),
-                     "[%d] ERR empty\r\n", i + 1);
+
+        // 给命令行加结束符
+        cmds[cmd_count][len] = '\0';
+
+        // 跳过空行
+        if (len == 0) {
             continue;
         }
- 
-        // 调用核心执行接口（递归执行单条指令）
+
+        // 命令数+1
+        cmd_count++;
+    }
+
+    // 空批量检测（无有效命令）
+    if (cmd_count == 0) {
+        return snprintf(response, 512, "ERROR empty batch commands\r\n");
+    }
+
+    //  逐条执行命令
+    char result_buf[8192] = {0};  // 批量结果缓冲区
+    char single_resp[512] = {0};  // 单条命令响应缓冲区
+
+    for (int i = 0; i < cmd_count; ++i) {
+        char *sub_tokens[3] = {0};
+        char line_copy[MAX_MULTI_LINE];
+        
+        // 拷贝命令行（防止分词函数修改原数组）
+        strncpy(line_copy, cmds[i], sizeof(line_copy) - 1);
+        line_copy[sizeof(line_copy) - 1] = '\0';  // 防止截断溢出
+
+        // 分词（复用原有逻辑）
+        int sub_count = kvs_split_tokens(line_copy, sub_tokens);
+        if (sub_count <= 0) {
+            snprintf(result_buf + strlen(result_buf),
+                     sizeof(result_buf) - strlen(result_buf) - 1,
+                     "[%d] ERROR: empty or invalid command\r\n", i + 1);
+            continue;
+        }
+
+        // 执行单条命令（复用原有协议过滤逻辑）
         memset(single_resp, 0, sizeof(single_resp));
         kvs_protocol_filter(sub_tokens, sub_count, single_resp);
- 
-        // 将结果追加到输出缓冲区
+        // 追加单条结果到批量结果
         snprintf(result_buf + strlen(result_buf),
-                 sizeof(result_buf) - strlen(result_buf),
-                 "[%d] %s", i + 1, single_resp);
+                 sizeof(result_buf) - strlen(result_buf) - 1,
+                 "%s", single_resp);
     }
- 
-    // --- Step 4: 汇总统计 ---
-    snprintf(result_buf + strlen(result_buf),
-             sizeof(result_buf) - strlen(result_buf),
-             "MULTI DONE (%d cmds)\r\n", cmd_count);
- 
-    //return snprintf(response, 8192, "%s", result_buf);
-    return sprintf(response,"Multi OK\r\n");
+
+    // 将最终结果写入响应缓冲区
+    return snprintf(response, 8192, "%s", result_buf);
 }
 
-
+/*
 int kvs_protocol(char *msg,int length,char *response){
     //printf("recv %d :%s\n",length,msg);
 //SET Key Value
 //GET Key
 //DEL key
     if(msg==NULL||length<=0||response==NULL) return -1;
-    if (strncmp(msg, "MULTI", 5) == 0)  {
-      return kvs_handle_multi(msg,length, response);
-   }
-    else {
     char *tokens[KVS_MAX_TOKENS]={0};
     int count = kvs_split_tokens(msg,tokens);
     if(count==-1) return -1;
     return kvs_protocol_filter(tokens,count,response);
-    }
 }
-
+*/
 int init_kvengine(void){
 #if ENABLE_ARRAY
     memset(&global_array, 0, sizeof(kvs_array_t));

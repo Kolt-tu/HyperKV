@@ -141,13 +141,15 @@ void easy_testcase(int connfd){
 ./Testcase 192.168.134.130 2000 3
 ```      
 第三个参数代表 3->testcase_10w
-##### 测试结果
+##### 10w测试结果
 
-|内存分配方式|耗时（timeused）|QPS|
+|引擎|耗时（timeused）|QPS|
 |---|---|---|
-|mempool|65125 ms|1535|
-|kvs_malloc|64588 ms|1548|
-|jemalloc|65202 ms|1533|
+|array|167983 ms|595|
+|rbtree|87574 ms|1141|
+|hash|110363 ms|906|
+|skiptable|83056 ms|1204|
+|echo|62203 ms|1607|
 
 #### 结论
 mempool、kvs_malloc、jemalloc的QPS均比echo测试略低

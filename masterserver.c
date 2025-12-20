@@ -64,11 +64,6 @@ void *accept_thread(void *arg) {
     FileMeta file_meta;
     struct stat file_stat;
 
-    if (stat(MASTER_FILE, &file_stat) == -1) {
-        perror("【accept线程】主文件不存在或无权限");
-        close(master_fd);
-        pthread_exit(NULL);
-    }
     memset(&file_meta, 0, sizeof(FileMeta));
     strncpy(file_meta.filename, MASTER_FILE, sizeof(file_meta.filename)-1);
     file_meta.file_size = file_stat.st_size;

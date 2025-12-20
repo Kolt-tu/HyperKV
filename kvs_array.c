@@ -7,8 +7,8 @@ int kvs_array_create(kvs_array_t *elm){
         printf("table has alloc\n");
         return -1;
     }
-    //elm->table=kvs_malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));//分配了1024个大小
-     elm->table = pool_alloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
+    elm->table=kvs_malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));//分配了1024个大小
+    // elm->table = pool_alloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
     // elm->table = malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
     elm->idx=0;
     elm->total=0;
@@ -17,8 +17,8 @@ int kvs_array_create(kvs_array_t *elm){
 int kvs_array_destory(kvs_array_t *elm){
     if(!elm) return -1;
     if(elm->table) {
-       // kvs_free(elm->table);
-        pool_free(elm->table, KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
+        kvs_free(elm->table);
+       // pool_free(elm->table, KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
         //free(elm->table);
         return 0;
     }
@@ -31,15 +31,15 @@ int kvs_array_set(kvs_array_t *elm, char *key,char *value){
      char *str = kvs_array_get(elm,key);
      if(str != NULL) return 1;
 
-     char *kcopy = pool_alloc(strlen(key) + 1);
-     //char *kcopy = kvs_malloc(strlen(key) + 1);
+     char *kcopy = kvs_malloc(strlen(key) + 1);
+     //char *kcopy = pool_alloc(strlen(key) + 1);
      //char *kcopy = malloc(strlen(key) + 1);
      if(kcopy == NULL) return -2;
      memset(kcopy, 0, strlen(key)+1);
      stpncpy(kcopy, key, strlen(key));
 
-     char *kvalue = pool_alloc(strlen(value) + 1);
-     //char *kvalue = kvs_malloc(strlen(value) + 1);
+     char *kvalue = kvs_malloc(strlen(value) + 1);
+     //char *kvalue = pool_alloc(strlen(value) + 1);
      //char *kvalue = malloc(strlen(value) + 1);
      if(kvalue == NULL) return -2;
      memset(kvalue, 0, strlen(value)+1);
@@ -90,13 +90,13 @@ int kvs_array_del(kvs_array_t *elm, char *key){
     int i=0;
     for(i = 0;i < elm->total;i ++){
         if (strcmp(elm->table[i].key,key) == 0){
-            //kvs_free (elm->table[i].key);
-            pool_free(elm->table[i].key, strlen(elm->table[i].key) + 1);
+            kvs_free (elm->table[i].key);
+            //pool_free(elm->table[i].key, strlen(elm->table[i].key) + 1);
             //free (elm->table[i].key);
             elm->table[i].key = NULL;
 
-             //kvs_free (elm->table[i].value);
-            pool_free(elm->table[i].value, strlen(elm->table[i].value) + 1);
+             kvs_free (elm->table[i].value);
+            //pool_free(elm->table[i].value, strlen(elm->table[i].value) + 1);
              //free (elm->table[i].value);
             elm->table[i].value = NULL;
 //error:total>1024            
@@ -123,8 +123,8 @@ int kvs_array_mod(kvs_array_t *elm, char *key,char *value){
             continue;
         }
         if (strcmp(elm->table[i].key,key) == 0){
-            pool_free(elm->table[i].value, strlen(elm->table[i].value) + 1);
-            //kvs_free (elm->table[i].value);
+            kvs_free (elm->table[i].value);
+            //pool_free(elm->table[i].value, strlen(elm->table[i].value) + 1);
             //free (elm->table[i].value);
             char *kvalue = pool_alloc(strlen(value) + 1);
             if(kvalue == NULL) return -2;

@@ -102,7 +102,8 @@ void kvs_hash_destory(kvs_hash_t *hash) {
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
-
+    char *str = kvs_hash_get(hash,key);
+     if(str != NULL) return 1;
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
 	hashnode_t *node = hash->nodes[idx];
