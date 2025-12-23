@@ -1,4 +1,7 @@
-SET Doctor long
-SET Student qing
-SET Chef cola
-SET Electrician klot
+*3
+$3
+SET
+$7
+k1 \r\n
+$7
+v1 \r\n

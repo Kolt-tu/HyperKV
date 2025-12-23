@@ -31,9 +31,18 @@ int kvs_protocol(char *msg,int length,char *response);
 #define JOURNAL_RES      1
 // 
 #define CHUNK_SIZE       512
-#define MAX_MULTI_CMDS   64
-#define MAX_MULTI_LINE   64  // 单条命令最大长度
+#define MAX_MULTI_CMDS   1000
+#define MAX_MULTI_LINE   4096   // 单条命令最大长度
+ 
 
+// 转义字符定义（避免与内容冲突）
+#define ESCAPE_CHAR '\\'
+#define ESCAPE_R 'r'
+#define ESCAPE_N 'n'
+#define ESCAPE_ESC '\\'
+#define FIELD_SEP '\t'
+#define LINE_END "\r\n###\r\n"
+#define MAX_LINE_LEN 4096
 
 void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);

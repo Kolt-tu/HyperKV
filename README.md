@@ -145,10 +145,10 @@ void easy_testcase(int connfd){
 
 |引擎|耗时（timeused）|QPS|
 |---|---|---|
-|array|167983 ms|595|
-|rbtree|87574 ms|1141|
-|hash|110363 ms|906|
-|skiptable|83056 ms|1204|
+|array|176170 ms|567|
+|rbtree|96291 ms|1038|
+|hash|120793 ms|827|
+|skiptable|85233 ms|1173|
 |echo|62203 ms|1607|
 
 #### 结论
