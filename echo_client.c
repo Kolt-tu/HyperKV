@@ -48,7 +48,7 @@ int main(){
     int connfd = connect_tcpserver(ip, port);
     struct timeval tv_begin;
     gettimeofday(&tv_begin, NULL);
-    for(int i=0; i<10; i++){
+    for(int i=0; i<100000; i++){
 	send_msg(connfd, "hello", 6);
     char result[MAX_MSG_LENGTH] = {0};
     recv_msg(connfd, result, MAX_MSG_LENGTH);	
@@ -56,6 +56,6 @@ int main(){
 	 struct timeval tv_end;
     gettimeofday(&tv_end, NULL);
     int time_used = TIME_SUB_MS(tv_end, tv_begin);//ms
-    printf("echo testcase --> timeused:%d ms, qps:%d\n",time_used,10*1000/time_used);
+    printf("echo testcase --> timeused:%d ms, qps:%d\n",time_used,100000*1000/time_used);
     return 0;
 }

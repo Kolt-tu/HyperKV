@@ -1,6 +1,6 @@
 #ifndef __KV_STORE_H__
 #define __KV_STORE_H__
-
+#include <signal.h>  // 需包含信号处理头文件
 #include <stddef.h>  // 提供 size_t、NULL
 #include <string.h>  // 提供 strlen、memset、stncpy、strcmp
 #include <stdio.h>   // 提供 printf（解决 kvs_array.c 中 printf 未声明警告）
@@ -21,7 +21,7 @@ int kvs_protocol(char *msg,int length,char *response);
 #define HOOK_MAIN       0
 #define URING_MAIN      0
 
-#define KVS_MAX_TOKENS   128
+
 #define ENABLE_ARRAY     1
 #define ENABLE_RBTREE    1
 #define ENABLE_HASH      1
@@ -30,19 +30,8 @@ int kvs_protocol(char *msg,int length,char *response);
 #define SNAPSHOT_RES     1
 #define JOURNAL_RES      1
 // 
-#define CHUNK_SIZE       512
-#define MAX_MULTI_CMDS   1000
-#define MAX_MULTI_LINE   4096   // 单条命令最大长度
- 
-
-// 转义字符定义（避免与内容冲突）
-#define ESCAPE_CHAR '\\'
-#define ESCAPE_R 'r'
-#define ESCAPE_N 'n'
-#define ESCAPE_ESC '\\'
-#define FIELD_SEP '\t'
-#define LINE_END "\r\n###\r\n"
-#define MAX_LINE_LEN 4096
+#define KVS_MAX_TOKENS   3
+#define MAX_SINGLE_LINE   1001000   //命令最大长度
 
 void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);
@@ -61,7 +50,7 @@ typedef struct kvs_array_s{
 }kvs_array_t;
 
 int kvs_array_create(kvs_array_t *elm);
-int kvs_array_destory(kvs_array_t *elm);
+int kvs_array_destroy(kvs_array_t *elm);
 
 
 int kvs_array_set(kvs_array_t *elm, char *key,char *value);
@@ -102,7 +91,7 @@ typedef struct _rbtree {
 } kvs_rbtree_t;
 
 int kvs_rbtree_create(kvs_rbtree_t *elm);
-void kvs_rbtree_destory(kvs_rbtree_t *elm);
+void kvs_rbtree_destroy(kvs_rbtree_t *elm);
 int kvs_rbtree_set(kvs_rbtree_t *elm, char *key,char *value);
 char* kvs_rbtree_get(kvs_rbtree_t *elm, char *key);
 int kvs_rbtree_del(kvs_rbtree_t *elm, char *key);
@@ -137,7 +126,7 @@ typedef struct hashtable_s{
 
 
 int kvs_hash_create(kvs_hash_t *hash);
-void kvs_hash_destory(kvs_hash_t *hash);
+void kvs_hash_destroy(kvs_hash_t *hash);
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value);
 char * kvs_hash_get(kvs_hash_t *hash, char *key);
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) ;

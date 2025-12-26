@@ -344,7 +344,7 @@ int kvs_rbtree_create(kvs_rbtree_t *elm){
 	return 0;
 }
 
-void kvs_rbtree_destory(kvs_rbtree_t *elm){
+void kvs_rbtree_destroy(kvs_rbtree_t *elm){
     if (elm == NULL) return ;
 	rbtree_node *node = NULL;
 	

@@ -14,7 +14,7 @@ int kvs_array_create(kvs_array_t *elm){
     elm->total=0;
     return 0;
 }
-int kvs_array_destory(kvs_array_t *elm){
+int kvs_array_destroy(kvs_array_t *elm){
     if(!elm) return -1;
     if(elm->table) {
         kvs_free(elm->table);

@@ -25,23 +25,6 @@ static void *handle_slave_sync(void *arg) {
         return NULL;
     }
 
-    // //获取日志文件大小并发送（可选，方便从机校验）
-    // fseek(fp, 0, SEEK_END);
-    // long file_size = ftell(fp);
-    // fseek(fp, 0, SEEK_SET);
-    // char size_buf[64] = {0};
-       
-    // snprintf(size_buf, sizeof(size_buf), "SNAPSHOT_SIZE: %ld\r\n", file_size);
-    // send(slave_fd, size_buf, strlen(size_buf), 0);
-    // // 按块读取日志并发送（比按行更高效）
-    // char line[1024];
-    // while (fgets(line, sizeof(line), fp)) {
-    //     ssize_t sent = send(slave_fd, line, strlen(line), 0);
-    //     if (sent <= 0) {
-    //         perror("send journal to slave failed");
-    //         break;
-    //     }
-    // }
     size_t read_len;
     while ((read_len = fread(buf, 1, sizeof(buf), fp)) > 0) {
     ssize_t sent = send(slave_fd, buf, read_len, 0);
@@ -53,17 +36,14 @@ static void *handle_slave_sync(void *arg) {
     fclose(fp);
     printf("journal sent to slave successfully\n");
 
-    // 同步完成后，该连接保留用于后续实时命令广播
-    // 需将有效连接加入从机列表
+
     pthread_mutex_lock(&slave_mutex);
     if (slave_count < MAX_SLAVES) {
-        // 找到第一个空位置
         int i;
         for (i = 0; i < MAX_SLAVES; i++) {
             if (slaves[i].sockfd == 0) break;
         }
         slaves[i].sockfd = slave_fd;
-        // 这里可以补充从机地址（若需要）
         slave_count++;
         printf("Slave added to sync list (total slaves: %d)\n", slave_count);
     } else {
@@ -144,7 +124,7 @@ static void *slave_listener_thread(void *arg) {
         int sockfd = slaves[i].sockfd;
         if (sockfd <= 0) continue;
 
-        // 发送完整的 RESP 格式命令（无需额外拼接，从机直接解析）
+        // 发送完整的 RESP 格式命令
         ssize_t sent = send(sockfd, resp_cmd, resp_len, 0);
         if (sent <= 0) {
             printf("Slave %d disconnected, removing...\n", i);
@@ -170,21 +150,3 @@ void master_init(int slave_port) {
     }
     pthread_detach(tid);  // 分离线程，自动回收资源
 }
-
-// 主函数示例
-// int main() {
-//     // 初始化从机监听（端口6380）
-//     master_init(6380);
-
-//     // 模拟主机执行命令（测试广播）
-//     sleep(2);  // 等待从机连接
-//     journal_append("SET", "name", "test");
-//     journal_append("SET", "age", "20");
-
-//     // 保持主机运行
-//     while (1) {
-//         sleep(1);
-//     }
-
-//     return 0;
-// }

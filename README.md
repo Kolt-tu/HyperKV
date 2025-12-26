@@ -28,25 +28,30 @@ cd ..
     ```
 
 ## 2. 测试代码
+### 2.1 持久化（10w ）
 
-### 2.1 持久化
+#### 2.1.1 echo对比（测试10w条简单收发）
 
-为了方便测试使用简单案例分析：
+- 服务端运行：
 
-```
-void easy_testcase(int connfd){
-    testcase(connfd, "SET Teacher tu", "OK\r\n", "SET-Teacher");
-    testcase(connfd, "SET Doctor long", "OK\r\n", "SET-Doctor");
-    testcase(connfd, "SET Student qing", "OK\r\n", "SET-Student");
-    testcase(connfd, "SET Chef cola", "OK\r\n", "SET-Chef");
-    testcase(connfd, "SET Electrician klot", "OK\r\n", "SET-Electrician");
-    testcase(connfd, "GET Teacher", "tu\r\n", "GET-Teacher");
-    testcase(connfd, "GET Doctor", "long\r\n", "GET-Doctor");
-    testcase(connfd, "EXIST Teacher", "EXIST\r\n", "EXIST-Teacher");
-    testcase(connfd, "MOD Teacher TU", "OK\r\n", "MOD-Teacher");
-    testcase(connfd, "DEL Teacher", "OK\r\n", "DEL-Teacher");
-}
-```
+    ```bash
+    gcc -o echo_server echo_server.c
+    ./echo_server
+    ```
+- 客户端运行：
+
+    ```bash
+    gcc -o echo_client echo_client.c
+    ./echo_client
+    ```
+
+#### echo测试结果
+
+- 耗时：62203 ms
+
+- QPS：1607
+
+#### 2.1.2 性能对比
 
 #### 服务端运行说明
 
@@ -70,77 +75,8 @@ void easy_testcase(int connfd){
 ./Testcase 192.168.134.130 2000 0
 ```
 
-第三个参数代表 0->easy_testcase
+第三个参数代表 0->testcase_10w
 
-断开后重启服务端和客户端，通过网络编程发送LOAD恢复
-### 2.2 多条指令执行
-
-```
-#define Multi_CMD \
-"MULTI\n" \
-"SET K1 V1\n" \
-"GET K1\n" \
-"MOD K1 V2\n" \
-"EXIST K1\n" \
-"DEL K1\n" \
-"GET K1\n" \
-"END"
-```
-
-#### 客户端运行
-
-```bash
-./Testcase 192.168.134.130 2000 1
-```
-第三个参数代表 1->Multi_testcase
-### 2.3 发送长文章(1000字节)
-
-
-#### 客户端运行
-
-```bash
-./Testcase 192.168.134.130 2000 2
-```
-第三个参数代表 2->Article_testcase
-### 2.4 主从同步
-
-#### 客户端运行
-
-```bash
-./slaveserver
-```
-
-### 2.5 内存池性能比对（10w QPS）
-
-#### echo对比（基准测试）
-
-测试10条简单收发：
-
-- 服务端运行：
-
-    ```bash
-    gcc -o echo_server echo_server.c
-    ./echo_server
-    ```
-
-- 客户端运行：
-
-    ```bash
-    gcc -o echo_client echo_client.c
-    ./echo_client
-    ```
-
-#### echo测试结果
-
-- 耗时：3到6毫秒
-
-- QPS：1666-3333
-
-#### 性能对比（客户端运行命令）
-```bash
-./Testcase 192.168.134.130 2000 3
-```      
-第三个参数代表 3->testcase_10w
 ##### 10w测试结果
 
 |引擎|耗时（timeused）|QPS|
@@ -151,5 +87,55 @@ void easy_testcase(int connfd){
 |skiptable|85233 ms|1173|
 |echo|62203 ms|1607|
 
-#### 结论
-mempool、kvs_malloc、jemalloc的QPS均比echo测试略低
+#### 2.1.2 测试持久化 + 网络助手发送多条指令
+服务端断开重新运行，测试代码如下
+```bash
+-2\r\n$3\r\nGET\r\n$13\r\nteacher099999\r\n
+-2\r\n$4\r\nRGET\r\n$13\r\nteacher099999\r\n
+-2\r\n$4\r\nHGET\r\n$13\r\nteacher099999\r\n
+-2\r\n$4\r\nSGET\r\n$13\r\nteacher099999\r\n
+```
+### 2.2 主从同步 
+
+#### 从机编译运行（进入kvstoreslave文件）
+
+```bash
+cd submodule
+make
+cd ..
+make
+./kvstore_slave 2050
+```
+
+### 2.3 多条指令执行
+
+```
+#define Multi_CMD \
+"-3\r\n$3\r\nSET\r\n$5\r\nk1 \r\n\r\n$5\r\nv1 \r\n\r\n" \
+"-2\r\n$3\r\nGET\r\n$5\r\nk1 \r\n\r\n" \
+"-3\r\n$3\r\nMOD\r\n$5\r\nk1 \r\n\r\n$5\r\nv2 \r\n\r\n" \
+"-2\r\n$5\r\nEXIST\r\n$5\r\nk1 \r\n\r\n" \
+"-2\r\n$3\r\nDEL\r\n$5\r\nk1 \r\n\r\n" \
+"-2\r\n$3\r\nGET\r\n$5\r\nk1 \r\n\r\n"
+```
+
+#### 客户端运行
+
+```bash
+./Testcase 192.168.134.130 2000 1
+```
+第三个参数代表 1->Multi_testcase
+### 2.4 发送长文章
+
+
+#### 客户端运行
+
+```bash
+./Testcase 192.168.134.130 2000 2
+```
+第三个参数代表 2->Article_testcase
+
+#### 测试（网络助手）
+```bash
++2\r\n$3\r\nGET\r\n$18\r\narticle_3b8d1f6a\r\n\r\n
+```

@@ -1,6 +1,6 @@
-
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -69,22 +69,74 @@ int set_event(int fd, int event, int flag) {
 
 }
 
+void conn_buffer_init(struct conn *c) {
+    c->rsize = BUFFER_INITIAL_SIZE;
+    c->rbuffer = (char*)malloc(c->rsize);
+    c->rlength = 0;
 
+    c->wsize = BUFFER_INITIAL_SIZE;
+    c->wbuffer = (char*)malloc(c->wsize);
+    c->wlength = 0;
+}
+
+void conn_buffer_free(struct conn *c) {
+    if (c->rbuffer) {
+        free(c->rbuffer);
+        c->rbuffer = NULL;
+    }
+    if (c->wbuffer) {
+        free(c->wbuffer);
+        c->wbuffer = NULL;
+    }
+    c->rsize = 0;
+    c->rlength = 0;
+    c->wsize = 0;
+    c->wlength = 0;
+}
+
+
+void conn_buffer_resize_read(struct conn *c, int needed) {
+    if (c->rsize - c->rlength < needed) {
+        int new_size = c->rsize * 2;
+        // Ensure new size is enough
+        while (new_size - c->rlength < needed) {
+            new_size *= 2;
+        }
+        c->rbuffer = (char*)realloc(c->rbuffer, new_size);
+        c->rsize = new_size;
+        // printf("fd: %d resize rbuffer to %d\n", c->fd, c->rsize);
+    }
+}
+
+
+void conn_buffer_resize_write(struct conn *c, int needed) {
+    if (c->wsize < needed) {
+        int new_size = c->wsize * 2;
+        while (new_size < needed) {
+            new_size *= 2;
+        }
+        c->wbuffer = (char*)realloc(c->wbuffer, new_size);
+        c->wsize = new_size;
+    }
+}
 int event_register(int fd, int event) {
+    if (fd < 0) return -1;
 
-	if (fd < 0) return -1;
+    conn_list[fd].fd = fd;
+    conn_list[fd].r_action.recv_callback = recv_cb;
+    conn_list[fd].send_callback = send_cb;
 
-	conn_list[fd].fd = fd;
-	conn_list[fd].r_action.recv_callback = recv_cb;
-	conn_list[fd].send_callback = send_cb;
+    if (conn_list[fd].rbuffer == NULL) {
+        conn_buffer_init(&conn_list[fd]);
+    } else {
+      
+        conn_list[fd].rlength = 0;
+        conn_list[fd].wlength = 0;
+        memset(conn_list[fd].rbuffer, 0, conn_list[fd].rsize);
+        memset(conn_list[fd].wbuffer, 0, conn_list[fd].wsize);
+    }
 
-	memset(conn_list[fd].rbuffer, 0, BUFFER_LENGTH);
-	conn_list[fd].rlength = 0;
-
-	memset(conn_list[fd].wbuffer, 0, BUFFER_LENGTH);
-	conn_list[fd].wlength = 0;
-
-	set_event(fd, event, 1);
+    set_event(fd, event, 1);
 }
 
 
@@ -121,97 +173,86 @@ int accept_cb(int fd) {
 
 
 int recv_cb(int fd) {
+    struct conn *c = &conn_list[fd];
 
-	memset(conn_list[fd].rbuffer, 0, BUFFER_LENGTH );
-	int count = recv(fd, conn_list[fd].rbuffer, BUFFER_LENGTH, 0);
-	if (count == 0) { // disconnect
-		printf("client disconnect: %d\n", fd);
-		close(fd);
+    // 1. Expand buffer if running low on space (e.g., less than 4KB left)
+    conn_buffer_resize_read(c, 4096);
 
-		epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL); // unfinished
+    // 2. Recv into the buffer at the current offset (rlength)
+    //    We do NOT memset 0 the whole buffer here anymore.
+    int count = recv(fd, c->rbuffer + c->rlength, c->rsize - c->rlength - 1, 0);
 
-		return 0;
-	} else if (count < 0) { // 
+    if (count == 0) { // disconnect
+        printf("client disconnect: %d\n", fd);
+        close(fd);
+        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+        conn_buffer_free(c); // Free memory
+        return 0;
+    } else if (count < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; // Non-blocking wait
+        printf("count: %d, errno: %d, %s\n", count, errno, strerror(errno));
+        close(fd);
+        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+        conn_buffer_free(c); // Free memory
+        return 0;
+    }
 
-		printf("count: %d, errno: %d, %s\n", count, errno, strerror(errno));
-		close(fd);
-		epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+    // 3. Update length
+    c->rlength += count;
+    c->rbuffer[c->rlength] = '\0'; // Safety null-terminator
 
-		return 0;
-	}
+    // 4. Prepare Write Buffer (Heuristic: make it at least as big as read buffer)
+    conn_buffer_resize_write(c, c->rlength * 2 > BUFFER_INITIAL_SIZE ? c->rlength * 2 : BUFFER_INITIAL_SIZE);
 
-	conn_list[fd].rlength = count;
-	//printf("RECV: %s\n", conn_list[fd].rbuffer);
-	
-#if 0 // echo
-
-	conn_list[fd].wlength = conn_list[fd].rlength;
-	memcpy(conn_list[fd].wbuffer, conn_list[fd].rbuffer, conn_list[fd].wlength);
-
-	printf("[%d]RECV: %s\n", conn_list[fd].wlength, conn_list[fd].wbuffer);
-
-#elif ENABLE_HTTP
-
-	http_request(&conn_list[fd]);
-
-#elif ENABLE_WEBSOCKET
-
-	ws_request(&conn_list[fd]);
-#elif ENABLE_KVSTORE
-	kvs_request(&conn_list[fd]);
+    // 5. Call Handler
+    // Note: kvs_handler (kvs_protocol) will parse the buffer.
+    // If you implemented a robust parser, checking "complete packet" would happen here.
+    // For now, we assume the dynamic buffer caught the whole message or we try to parse what we have.
+#if ENABLE_KVSTORE
+    // Only try to handle if we have data. 
+    // Ideally, kvs_handler should return "0" if packet is incomplete. 
+    // Currently, we just execute.
+    c->wlength = kvs_handler(c->rbuffer, c->rlength, c->wbuffer);
 #endif
 
-	set_event(fd, EPOLLOUT, 0);
+    // 6. If we generated a response, get ready to send
+    if (c->wlength > 0) {
+        set_event(fd, EPOLLOUT, 0);
+    }
 
-	return count;
+    return count;
 }
 
 
 int send_cb(int fd) {
+    struct conn *c = &conn_list[fd];
 
-#if ENABLE_HTTP
+    // ... (Your existing WebSocket/HTTP logic if needed, omitted for brevity) ...
 
-	http_response(&conn_list[fd]);
+    int count = 0;
+    if (c->wlength > 0) {
+        count = send(fd, c->wbuffer, c->wlength, 0);
+    }
 
-#elif ENABLE_WEBSOCKET
+    if (count < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        close(fd);
+        conn_buffer_free(c);
+        return 0;
+    }
 
-	ws_response(&conn_list[fd]);
-#elif ENABLE_KVSTORE
+    // SUCCESSFUL SEND: Now we are ready for the next request.
+    // Reset Read Buffer for the next command
+    c->rlength = 0;
+    c->wlength = 0;
+    
+    // Optional: We don't free here, we keep the expanded buffer 
+    // for performance on the next large request.
+    
+    set_event(fd, EPOLLIN, 0); // Wait for next request
 
-    kvs_response(&conn_list[fd]);
-#endif
-
-	int count = 0;
-
-#if 1
-	if (conn_list[fd].status == 1) {
-		printf("SEND: %s\n", conn_list[fd].wbuffer);
-		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
-		set_event(fd, EPOLLOUT, 0);
-	} else if (conn_list[fd].status == 2) {
-		set_event(fd, EPOLLOUT, 0);
-	} else if (conn_list[fd].status == 0) {
-
-		if (conn_list[fd].wlength != 0) {
-			count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
-		}
-		
-		set_event(fd, EPOLLIN, 0);
-	}
-#else
-
-	if (conn_list[fd].wlength != 0) {
-		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
-	}
-	
-	set_event(fd, EPOLLIN, 0);
-
-#endif
-	//set_event(fd, EPOLLOUT, 0);
-
-	return count;
+    return count;
 }
-
 
 
 int R_init_server(unsigned short port) {
@@ -285,4 +326,3 @@ int reactor_main(unsigned short port,msg_handler handler) {
 	
 
 }
-

@@ -12,19 +12,23 @@ kvs_hash_t global_hash = {0};
  #if ENABLE_SKIPTABLE
 kvs_skiptable_t global_skiptable = {0};
 #endif
+
 int g_res_mode = -1;  // 初始值-1表示未初始化
+
+bool flag_load = false;
+bool flag_article = false;
+bool flag_multi = false;
 
 void *kvs_malloc(size_t size){
     return malloc(size);
 }
-
 void kvs_free(void *ptr){
     return free(ptr);
 }
 
 
 const char *command[] = {
-    "SET","GET","DEL","MOD","EXIST","SAVE","LOAD",//要加逗号一直之找不到错。。。
+    "SET","GET","DEL","MOD","EXIST",//要加逗号一直之找不到错。。。
     "RSET","RGET","RDEL","RMOD","REXIST",
     "HSET","HGET","HDEL","HMOD","HEXIST",
     "SSET","SGET","SDEL","SMOD","SEXIST"
@@ -42,8 +46,6 @@ enum{
     KVS_CMD_DEL,
     KVS_CMD_MOD,
     KVS_CMD_EXIST,
-    KVS_CMD_SAVE,
-    KVS_CMD_LOAD,
     //rbtree
     KVS_CMD_RSET,
     KVS_CMD_RGET,
@@ -65,130 +67,6 @@ enum{
     KVS_CMD_COUNT,
 };
 
-int kvs_split_tokens(char *msg, char *tokens[]) {
-    if (msg == NULL || tokens == NULL) {
-        return -1;
-    }
-
-    // 只移除命令行末尾的 \r\n（而非所有），保留内容中的 \r\n
-    size_t len = strlen(msg);
-    while (len > 0 && (msg[len-1] == '\r' || msg[len-1] == '\n')) {
-        msg[len-1] = '\0'; // 移除末尾换行符
-        len--;
-    }
-    if (len == 0) {
-        return 0; // 空命令
-    }
-    // 分割命令（SET）
-    char *cmd_end = strchr(msg, ' ');
-    if (cmd_end == NULL) {
-        tokens[0] = msg;
-        return 1; // 只有命令，无参数
-    }
-    *cmd_end = '\0';
-    tokens[0] = msg;
-
-    // 分割 key（从第一个空格后开始，到第二个空格前）
-    char *key_start = cmd_end + 1;
-    char *key_end = strchr(key_start, ' ');
-    if (key_end == NULL) {
-        tokens[1] = key_start;
-        return 2; // 只有命令和 key，无 value（不符合 SET 格式，但兼容其他命令）
-    }
-    *key_end = '\0';
-    tokens[1] = key_start;
-
-    // 分割 value（key 后的所有内容，包含其中的 \r\n）
-    tokens[2] = key_end + 1;
-    return 3; // SET 命令固定返回 3 个 token
-}
-//snapshot
-//.rdb.tmp格式标识(Redis 等键值存储中快照文件的常用后缀) + 状态标识(临时文件)
-//内存数据写到磁盘里(备份)
-int per_save_snapshot(void){
-   FILE *fp = fopen("snapshot.rdb.tmp", "w");
-   if(!fp) {
-      perror("open snapshot.txt");
-      return -1;
-   }
-   //fprintf(fp, " KVS persistence snapshot \n");
-   #if ENABLE_ARRAY
-   for (int i = 0; i < global_array.total; i++){
-      if (global_array.table[i].key){
-         fprintf(fp,"SET %s %s\n", global_array.table[i].key, global_array.table[i].value);
-      }
-   }
-   #endif 
-   #if ENABLE_RBTREE
-   void save_rbtree_node(rbtree_node *node,kvs_rbtree_t *T, FILE *FP){  // 嵌套定义错误
-      if (node == T->nil) return;
-      save_rbtree_node(node -> left, T, fp);  // 参数FP写成fp，大小写不一致
-      if (node->key){
-         fprintf(fp, "RSET %s %s \n", node->key, (char*)node -> value);
-      save_rbtree_node(node->right, T, fp);  // 花括号不匹配，少了}
-      }
-      save_rbtree_node(global_rbtree.root, &global_rbtree, fp);  // 递归调用位置错误（应在函数外调用）
-   }
-   #endif
-   #if ENABLE_HASH
-   for (int i=0; i<global_hash.max_slots; i++){
-      hashnode_t *node = global_hash.nodes[i];
-      while (node){
-         fprintf(fp,"HSET %s %s\n", node->key, node->value);
-         node = node->next;
-      }
-   }
-   #endif
-   fflush(fp);//将用户态缓冲区数据刷到内核缓冲区；
-   fsync(fileno(fp));//强制内核将数据刷到磁盘（保证物理存储，避免断电丢失）；
-   fclose(fp);//关闭临时文件；
-   rename("snapshot.rdb.tmp", "snapshot.txt");//原子重命名临时文件为最终快照文件（snapshot.txt）
-   return 0;
-}
-//kvstore启动时，会自动调用它，把磁盘文件数据内容加载内存中(恢复)
-int per_load_snapshot(void){
-   FILE *fp = fopen("snapshot.txt", "r");
-   if (!fp) return -1;
-
-   char line[1024];
-   while (fgets(line, sizeof(line), fp)){
-      char *tokens[3] = {0};
-      int count = kvs_split_tokens(line, tokens);
-      if (count < 3 || tokens[0] == NULL || tokens[1] == NULL || tokens[2] == NULL) {
-       printf("Skip invalid line: %s\n", line); // 调试打印
-       continue;
-}
-
-      char *cmd = tokens[0];
-      char *key = tokens[1];
-      char *value = tokens[2];
-
-   #if ENABLE_ARRAY
-      if (strcmp(cmd, "SET") == 0)   kvs_array_set(&global_array, key, value);
-   #endif
-   #if ENABLE_RBTREE
-      if (strcmp(cmd, "RSET") == 0)  kvs_rbtree_set(&global_rbtree, key, value);
-   #endif
-   #if ENABLE_HASH
-      if (strcmp(cmd, "HSET") == 0)  kvs_hash_set(&global_hash, key, value);
-   #endif
-   }
-
-   fclose(fp);
-   return 0;
-}
-
-
-//journal
-
-static FILE *journal_fp = NULL;
-void journal_init(){
-   journal_fp = fopen("journal.txt","ab+");
-   if(!journal_fp){
-      perror("journal.txt");
-      exit(1);
-   }
-}
 // 构造 RESP 格式命令（数组+批量字符串）
 static int build_resp_command(const char *op, const char *key, const char *value, char *resp_buf, size_t buf_len) {
     if (!op || !key || !resp_buf || buf_len == 0) return -1;
@@ -213,19 +91,165 @@ static int build_resp_command(const char *op, const char *key, const char *value
     return (written < buf_len) ? written : -3;  // 确保不溢出
 }
 
+static int escape_special_chars(const char *src, char *dest, size_t dest_len) {
+    // 入参合法性检查
+    if (src == NULL || dest == NULL || dest_len == 0) {
+        fprintf(stderr, "escape_special_chars: invalid params\n");
+        return -1;
+    }
+
+    size_t src_idx = 0;  // 原字符串索引
+    size_t dest_idx = 0; // 目标缓冲区索引
+    while (src[src_idx] != '\0' && dest_idx < dest_len - 1) { // 留1字节存'\0'
+        switch (src[src_idx]) {
+            // 转义回车符：\r → \\r
+            case '\r':
+                dest[dest_idx++] = '\\';
+                dest[dest_idx++] = 'r';
+                break;
+            // 转义换行符：\n → \\n
+            case '\n':
+                dest[dest_idx++] = '\\';
+                dest[dest_idx++] = 'n';
+                break;
+            // 转义反斜杠：\ → \\
+            case '\\':
+                dest[dest_idx++] = '\\';
+                dest[dest_idx++] = '\\';
+                break;
+            // 其他字符直接拷贝
+            default:
+                dest[dest_idx++] = src[src_idx];
+                break;
+        }
+        src_idx++;
+    }
+
+    // 检查缓冲区是否溢出
+    if (src[src_idx] != '\0' && dest_idx >= dest_len - 1) {
+        fprintf(stderr, "escape_special_chars: dest buffer overflow\n");
+        return -1;
+    }
+
+    // 添加字符串结束符
+    dest[dest_idx] = '\0';
+    return (int)dest_idx; // 返回转义后的有效长度
+}
+//snapshot
+int per_save_snapshot(void){
+   FILE *snapshot_fp = fopen("snapshot.txt", "wb");//以二进制覆盖写
+   if(!snapshot_fp) {
+      perror("open snapshot.txt");
+      return -1;
+   }
+   char resp_buf[MAX_SINGLE_LINE] = {0};  // 足够容纳 RESP 格式
+
+   #if ENABLE_ARRAY
+   for (int i = 0; i < global_array.total; i++){
+      memset(resp_buf, 0, sizeof(resp_buf));
+      if (global_array.table[i].key){
+         int resp_len = build_resp_command("SET", global_array.table[i].key, global_array.table[i].value, resp_buf, sizeof(resp_buf));
+         fwrite(resp_buf, 1, resp_len, snapshot_fp);
+      }
+   }
+   #endif 
+   #if ENABLE_RBTREE
+   // 红黑树节点遍历回调函数：将节点写入快照
+  
+    auto void rbtree_save_node(rbtree_node *node, FILE *fp, char *resp_buf, size_t buf_len) {
+        if (node == global_rbtree.nil) return;
+        memset(resp_buf, 0, buf_len);
+        // 使用红黑树对应的RSET命令构建RESP格式
+        int resp_len = build_resp_command("RSET", node->key, (char*)node->value, resp_buf, buf_len);
+        if (resp_len > 0) {
+            fwrite(resp_buf, 1, resp_len, fp);
+        }
+    }
+    // 递归中序遍历红黑树
+    auto void rbtree_traverse_save(rbtree_node *node, FILE *fp, char *resp_buf, size_t buf_len) {
+        if (node == global_rbtree.nil) return;
+        rbtree_traverse_save(node->left, fp, resp_buf, buf_len);  // 左子树
+        rbtree_save_node(node, fp, resp_buf, buf_len);            // 当前节点
+        rbtree_traverse_save(node->right, fp, resp_buf, buf_len); // 右子树
+    }
+
+    // 开始遍历红黑树并保存
+    rbtree_traverse_save(global_rbtree.root, snapshot_fp, resp_buf, sizeof(resp_buf));
+   #endif
+   #if ENABLE_HASH
+   for (int i=0; i<global_hash.max_slots; i++){
+      hashnode_t *node = global_hash.nodes[i];
+      while (node){
+         memset(resp_buf, 0, sizeof(resp_buf));
+         int resp_len = build_resp_command("HSET", node->key, node->value, resp_buf, sizeof(resp_buf));
+         fwrite(resp_buf, 1, resp_len, snapshot_fp);
+         node = node->next;
+      }
+   }
+   #endif
+   #if ENABLE_SKIPTABLE
+      skiptable_node_t *current = global_skiptable.header->forward[0];
+       while (current) {
+        memset(resp_buf, 0, sizeof(resp_buf));
+        // 使用跳表对应的SSET命令构建RESP格式
+        int resp_len = build_resp_command("SSET", current->key, current->value, resp_buf, sizeof(resp_buf));
+        if (resp_len > 0) {
+            fwrite(resp_buf, 1, resp_len, snapshot_fp);
+        }
+        current = current->forward[0];  // 移动到下一个节点
+    }
+   #endif
+
+   fflush(snapshot_fp);//将用户态缓冲区数据刷到内核缓冲区；
+   fsync(fileno(snapshot_fp));//强制内核将数据刷到磁盘（保证物理存储，避免断电丢失）；
+   fclose(snapshot_fp);
+   return 0;
+}
+
+//kvstore启动时，会自动调用它，把磁盘文件数据内容加载内存中(恢复)
+//
+int per_load_snapshot(void){
+   FILE *snapshot_fp = fopen("snapshot.txt", "rb");//以二进制读
+   if (!snapshot_fp) return -1;
+   char *data;
+   char snapshot_resp[MAX_SINGLE_LINE] = {0};// char *野指针未初始化的 snapshot_resp 指向随机内存,返回的length会错误
+   flag_load = true; 
+	fseek(snapshot_fp, 0, SEEK_END);
+	int length = ftell(snapshot_fp);
+	data = (char *)malloc((length + 1) * sizeof(char));
+	rewind(snapshot_fp);
+	length = fread(data, 1, length, snapshot_fp);
+	data[length] = '\0'; 
+   fclose(snapshot_fp);
+   int total_resp_len = kvs_protocol(data, length, snapshot_resp);
+   free(data);
+   //free(snapshot_resp); 
+	return 0;
+
+}
+//journal
+
+static FILE *journal_fp = NULL;
+void journal_init(){
+   journal_fp = fopen("journal.txt","ab");//追加写以二进制
+   if(!journal_fp){
+      perror("journal.txt");
+      exit(1);
+   }
+}
+
 // 修改后的 journal_append：存储+广播 RESP 格式命令
 void journal_append(const char *op, const char *key, const char *value) {
     if (!key || key[0] == '\0') return;
     if (!journal_fp) journal_init();
 
     // 1. 构造 RESP 格式命令
-    char resp_buf[MAX_LINE_LEN * 2] = {0};  // 足够容纳 RESP 格式
+    char resp_buf[MAX_SINGLE_LINE] = {0};  // 足够容纳 RESP 格式
     int resp_len = build_resp_command(op, key, value, resp_buf, sizeof(resp_buf));
     if (resp_len < 0) {
         fprintf(stderr, "journal_append: build RESP command failed (code: %d)\n", resp_len);
         return;
     }
-
     // 2. 写入本地 journal.txt（存储 RESP 格式）
     fwrite(resp_buf, 1, resp_len, journal_fp);
     fflush(journal_fp);
@@ -242,109 +266,40 @@ int journal_replay(void){
       perror("journal.txt");
       exit(1);
    }
+   char *data;
+   char *jour_resp; // 动态缓冲区指针
+   flag_load = true; 
+   fseek(fp, 0, SEEK_END);
+   long file_len = ftell(fp); // 修正：用long接收文件长度
+   fseek(fp, 0, SEEK_SET);
 
-   char line[1024];
-   //循环读直到末尾
-   while(fgets(line, sizeof(line), fp)){
-      char *tokens[3] = {0};
-      int count = kvs_split_tokens(line, tokens);
-      if(count < 2) continue;
-
-      char *op = tokens[0];
-      char *key = tokens[1];
-      char *value = tokens[2];
-      
-      // 定义转义缓冲区（足够容纳转义后的内容）
-      char escaped_key[MAX_LINE_LEN] = {0};
-      char escaped_value[MAX_LINE_LEN] = {0};
-
-      // 转义key
-      if (escape_special_chars(key, escaped_key, sizeof(escaped_key)) < 0) {
-        fprintf(stderr, "journal_append: escape key failed\n");
-        return -1;
-      }
-      if(strcmp(op, "SET") == 0 && value){
-        kvs_array_set(&global_array, escaped_key, value);
-      } else if(strcmp(op, "MOD") == 0 && value){
-        kvs_array_mod(&global_array ,key, value);
-      } else if(strcmp(op, "DEL") == 0){
-        kvs_array_del(&global_array ,key);
-      }
+   data = (char *)malloc(file_len + 1);
+   if (!data) {
+      perror("malloc data failed");
+      fclose(fp);
+      exit(1);
    }
+   size_t read_len = fread(data, 1, file_len, fp);
+   data[read_len] = '\0';
+   fclose(fp);
+
+   // 步骤2：动态分配响应缓冲区（预估40万条响应，每条4字节，预留2倍空间）
+   size_t resp_buf_size = 400000 * 4 * 2; // 3.2MB，可根据实际调整
+   jour_resp = (char *)malloc(resp_buf_size);
+   if (!jour_resp) {
+      perror("malloc jour_resp failed");
+      free(data);
+      exit(1);
+   }
+   memset(jour_resp, 0, resp_buf_size);
+
+   // 步骤3：解析命令（此时响应缓冲区足够大，不会溢出）
+   int total_resp_len = kvs_protocol(data, read_len, jour_resp);
+
+   // 步骤4：释放内存
+   free(data);
+   free(jour_resp); // 必须释放动态内存
    return 0;
-}
-
-
-static char *load_chunked_value(char *key) {
-    char *str = kvs_array_get(&global_array, key);//判断是不是短篇，是短篇直接取
-    if(str != NULL) return str;
-    char meta_key[15];
-    snprintf(meta_key, sizeof(meta_key), "%s#meta", key);
-    char *meta_val = kvs_array_get(&global_array, meta_key);
-    if (!meta_val) return NULL;
- 
-    int chunks = atoi(meta_val);
-    char *result = malloc(chunks * CHUNK_SIZE + 1);
-    result[0] = '\0';
- 
-    char subkey[15];
-    for (int i = 0; i < chunks; i++) {
-        snprintf(subkey, sizeof(subkey), "%s#%d", key, i);
-        char *chunk = kvs_array_get(&global_array, subkey);
-        if (chunk) strcat(result, chunk);
-    }
-    return result;
-}
-
-static int save_chunked_value(char *key, char *value) {
-   char *str = load_chunked_value(key);
-   if(str != NULL) return 1;
-    int len = strlen(value);
-    int kvs_ret = 0;
-    int chunks = (len + CHUNK_SIZE - 1) / CHUNK_SIZE;
-    if (chunks <= 1){//判断是不是短篇
-        kvs_ret = kvs_array_set(&global_array, key, value);
-        journal_append("SET", key, value);
-        return kvs_ret;
-    }
-    //长篇
-    char subkey[15];
-    char chunkbuf[CHUNK_SIZE + 1];
-    
-    for (int i = 0; i < chunks; i++) {
-        snprintf(subkey, sizeof(subkey), "%s#%d", key, i);
-        int start = i * CHUNK_SIZE;
-        int size = (len - start > CHUNK_SIZE) ? CHUNK_SIZE : (len - start);
-        strncpy(chunkbuf, value + start, size);
-        chunkbuf[size] = '\0';
-        kvs_ret = kvs_array_set(&global_array, subkey, chunkbuf);
-        journal_append("SET", subkey, chunkbuf);
-    }
- 
-    snprintf(subkey, sizeof(subkey), "%s#meta", key);
-    char meta[5];
-    sprintf(meta, "%d", chunks);
-    kvs_ret = kvs_array_set(&global_array, subkey, meta);
-    journal_append("SET", subkey, meta);
-    return kvs_ret ;
-}
-
-
-static void delete_chunked_value(const char *key) {
-    char meta_key[512];
-    snprintf(meta_key, sizeof(meta_key), "%s#meta", key);
-    char *meta_val = kvs_array_get(&global_array, meta_key);
-    if (!meta_val) return;
- 
-    int chunks = atoi(meta_val);
-    char subkey[512];
-    for (int i = 0; i < chunks; i++) {
-        snprintf(subkey, sizeof(subkey), "%s#%d", key, i);
-        kvs_array_del(&global_array, subkey);
-        journal_append("DEL", subkey, "");
-    }
-    kvs_array_del(&global_array, meta_key);
-    journal_append("DEL", meta_key, "");
 }
 
 //SET key value
@@ -366,13 +321,14 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
    char *key = tokens[1];
    char *value = tokens[2];
    char *result = NULL;
-   char escaped_result[MAX_LINE_LEN] = {0};
+   char escaped_result[MAX_SINGLE_LINE] = {0};
    switch(cmd){
 #if ENABLE_ARRAY
     case KVS_CMD_SET:
          kv_ret = kvs_array_set(&global_array ,key, value);
-         journal_append("SET", key, value);
-         //kv_ret = save_chunked_value(key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("SET", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -389,12 +345,14 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
             if (escape_special_chars(result, escaped_result, sizeof(escaped_result)) < 0) {
             return -1;
             }
-            ret=sprintf(response,"%s\r\n",escaped_result);
+            ret=sprintf(response,"%s\r\n", escaped_result);
          }
          break;
     case KVS_CMD_DEL:
          kv_ret = kvs_array_del(&global_array ,key);
-         journal_append("DEL", key, NULL);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("DEL", key, NULL);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -405,7 +363,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_MOD:
          kv_ret = kvs_array_mod(&global_array, key, value);
-         journal_append("MOD", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("MOD", key, value);
+         }
          if (kv_ret < 0) {
              ret = sprintf(response, "ERROR\r\n");
          } else if (kv_ret == 0) {
@@ -427,7 +387,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_RBTREE
     case KVS_CMD_RSET:
          kv_ret = kvs_rbtree_set(&global_rbtree ,key, value);
-         journal_append("RSET", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("RSET", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -444,12 +406,14 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
             if (escape_special_chars(result, escaped_result, sizeof(escaped_result)) < 0) {
             return -1;
             }
-            ret=sprintf(response,"%s\r\n",result);
+            ret=sprintf(response,"%s\r\n", escaped_result);
          }
          break;
     case KVS_CMD_RDEL:
          kv_ret = kvs_rbtree_del(&global_rbtree ,key);
-         journal_append("RDEL", key, NULL);
+         if (g_res_mode && !flag_load && !flag_article) {
+               journal_append("RDEL", key, NULL);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -460,7 +424,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_RMOD:
          kv_ret = kvs_rbtree_mod(&global_rbtree, key, value);
-         journal_append("RMOD", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("RMOD", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -482,7 +448,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_HASH
     case KVS_CMD_HSET:
          kv_ret = kvs_hash_set(&global_hash ,key, value);
-         journal_append("HSET", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("HSET", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -500,13 +468,15 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
             if (escape_special_chars(result, escaped_result, sizeof(escaped_result)) < 0) {
             return -1;
             }
-            ret=sprintf(response,"%s\r\n",result);
+            ret=sprintf(response,"%s\r\n", escaped_result);
          }
          break;
          }
     case KVS_CMD_HDEL:
          kv_ret = kvs_hash_del(&global_hash ,key);
-         journal_append("HDEL", key, NULL);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("HDEL", key, NULL);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -517,7 +487,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_HMOD:
          kv_ret = kvs_hash_mod(&global_hash, key, value);
-         journal_append("HMOD", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("HMOD", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -539,7 +511,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
 #if ENABLE_SKIPTABLE
     case KVS_CMD_SSET:
          kv_ret = kvs_skiptable_set(&global_skiptable ,key, value);
-         journal_append("SSET", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("SSET", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -557,13 +531,15 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
             if (escape_special_chars(result, escaped_result, sizeof(escaped_result)) < 0) {
             return -1;
             }
-            ret=sprintf(response,"%s\r\n",result);
+            ret=sprintf(response,"%s\r\n", escaped_result);
          }
          break;
          }
     case KVS_CMD_SDEL:
          kv_ret = kvs_skiptable_del(&global_skiptable ,key);
-         journal_append("SDEL", key, NULL);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("SDEL", key,  NULL);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -574,7 +550,9 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
          break;
     case KVS_CMD_SMOD:
          kv_ret = kvs_skiptable_mod(&global_skiptable, key, value);
-         journal_append("SMOD", key, value);
+         if (g_res_mode && !flag_load && !flag_article) {
+            journal_append("SMOD", key, value);
+         }
          if (kv_ret < 0){
             ret=sprintf(response,"ERROR\r\n");
          } else if (kv_ret == 0){
@@ -592,27 +570,6 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
         }
         break;
 #endif
-//snapshot
-    case KVS_CMD_SAVE:{
-      if (!g_res_mode) kv_ret = per_save_snapshot();
-      else kv_ret = 0;
-         if(kv_ret == 0) {
-            ret=sprintf(response,"SAVE OK\r\n");
-         }else {
-            ret=sprintf(response,"SAVE ERROR\r\n");
-         }
-         break;
-         }
-    case KVS_CMD_LOAD:{
-      if (!g_res_mode)  kv_ret = per_load_snapshot();
-      else  kv_ret = journal_replay();   //journal
-         if(kv_ret == 0) {
-            ret=sprintf(response,"LOAD OK\r\n");
-         }else {
-            ret=sprintf(response,"LOAD ERROR\r\n");
-         }
-         break;
-         }
    default:
         ret=sprintf(response,"UNKNOWN COMMAND\r\n");
         break;
@@ -653,7 +610,7 @@ static int resp_parse_int(const char **p, const char *end, int *out_num) {
 
 // 3. 解析批量字符串（$开头），返回内容指针（需用户自行管理内存）
 static int resp_parse_bulk_string(const char **p, const char *end, char *out_buf, int max_buf_len) {
-    *p = resp_skip_whitespace(*p, end);
+   *p = resp_skip_whitespace(*p, end);
     if (*p >= end || **p != '$') {
         return -1;  // 不是批量字符串
     }
@@ -662,7 +619,7 @@ static int resp_parse_bulk_string(const char **p, const char *end, char *out_buf
     // 解析长度
     int len;
     if (resp_parse_int(p, end, &len) != 0) {
-        return -2;  // 长度解析失败
+        return -2; // 长度解析失败
     }
     if (len < 0 || len >= max_buf_len) {
         return -3;  // 长度无效或超过缓冲区
@@ -672,10 +629,13 @@ static int resp_parse_bulk_string(const char **p, const char *end, char *out_buf
     if (*p + len > end) {
         return -4;  // 内容长度不足
     }
+    if (*p + len + 2 > end) {
+        return 0;  // 不完整 ←←←← 关键修改！
+    }
     memcpy(out_buf, *p, len);
     out_buf[len] = '\0';  // 加字符串结束符
-    *p += len;
-
+    *p += len; 
+    //printf("%d\n",len);
     // 跳过结尾的\r\n
     if (*p + 1 >= end || **p != '\r' || *(*p+1) != '\n') {
         return -5;  // 缺少结尾\r\n
@@ -687,11 +647,16 @@ static int resp_parse_bulk_string(const char **p, const char *end, char *out_buf
 // 4. 解析RESP数组（*开头，对应命令）
 static int resp_parse_array(const char **p, const char *end, char *cmd_bufs[], int max_cmd_count, int max_buf_len) {
     *p = resp_skip_whitespace(*p, end);
-    if (*p >= end || **p != '*') {
+    if (*p >= end || (**p != '*' && **p != '+' && **p != '-')) {
         return -1;  // 不是数组，或已到末尾
     }
+    if (**p == '-') {
+        flag_multi = true;  //是批量
+    }
+    if (**p == '+') {
+        flag_article = true;  //是文章
+    }
     (*p)++;  // 跳过*
-
     // 解析数组长度（命令的元素个数）
     int arr_len;
     if (resp_parse_int(p, end, &arr_len) != 0) {
@@ -700,31 +665,35 @@ static int resp_parse_array(const char **p, const char *end, char *cmd_bufs[], i
     if (arr_len <= 0 || arr_len > max_cmd_count) {
         return -3;  // 数组长度无效
     }
-
+   
     // 逐个解析数组元素（每个元素是批量字符串）
     for (int i = 0; i < arr_len; i++) {
         if (resp_parse_bulk_string(p, end, cmd_bufs[i], max_buf_len) < 0) {
-            return -4 - i;  // 第i个元素解析失败
+            return -4 - i;  
         }
     }
-    return arr_len;  // 返回数组元素个数（命令参数个数）
+    return arr_len;  
 }
 
-// -------------------------- 改造后的kvs_protocol函数（支持多条命令） --------------------------
+
 int kvs_protocol(char *msg, int length, char *response) {
+
     if (!msg || !response || length <= 0 ) {
+      if(flag_load) flag_load = !flag_load;
         return -1;
     }
     const char *p = msg;
     const char *msg_end = msg + length;
-    int total_written = 0;  // 记录最终响应已写入的长度
-
+   //  printf("%zd\n", strlen(msg));
+   //  printf("%s\n", msg_end-100);
+    int total_written = 0;  
+    int written = 0;
     // 为命令元素分配缓冲区（支持特殊字符）
-    char cmd_elements[KVS_MAX_TOKENS][MAX_MULTI_LINE];
+    char cmd_elements[KVS_MAX_TOKENS][MAX_SINGLE_LINE];
     char *cmd_tokens[KVS_MAX_TOKENS];
     for (int i = 0; i < KVS_MAX_TOKENS; i++) {
         cmd_tokens[i] = cmd_elements[i];
-        memset(cmd_elements[i], 0, MAX_MULTI_LINE); // 初始化缓冲区
+        memset(cmd_elements[i], 0, MAX_SINGLE_LINE); 
     }
 
     // -------------------------- 循环解析多条RESP命令 --------------------------
@@ -735,30 +704,47 @@ int kvs_protocol(char *msg, int length, char *response) {
 
         // 解析单条RESP数组命令
         memset(cmd_elements, 0, sizeof(cmd_elements)); // 清空命令缓冲区
-        int cmd_count = resp_parse_array(&p, msg_end, cmd_tokens, KVS_MAX_TOKENS, MAX_MULTI_LINE);
-
+        int cmd_count = resp_parse_array(&p, msg_end, cmd_tokens, KVS_MAX_TOKENS, MAX_SINGLE_LINE);
+        
         // 处理单条命令解析失败
         if (cmd_count <= 0) {
-            char err_msg[256] = {0};
-            sprintf(err_msg, "-ERROR: invalid RESP format (code: %d)\r\n", cmd_count);
-            // 安全拼接错误信息到最终响应
-            int written = sprintf(response + total_written, "%s", err_msg);
-            total_written += written;
-            // 跳过当前错误的命令内容，避免死循环（简单处理：移动指针到下一个*或末尾）
-            while (p < msg_end && *p != '*') p++;
+            //fprintf(stderr, "-ERROR: invalid RESP format (code: %d)\r\n", cmd_count);
+            while (p < msg_end && (*p != '*' && *p != '+' && *p != '-')) p++;
             continue;
         }
 
         // -------------------------- 执行单条命令 --------------------------
-        char single_resp[MAX_MULTI_LINE] = {0};
-        kvs_protocol_filter(cmd_tokens, cmd_count, single_resp);
+      
+         // 在解析并执行单条命令前添加
+         char single_resp[MAX_SINGLE_LINE] = {0};
+         kvs_protocol_filter(cmd_tokens, cmd_count, single_resp);
 
-        // -------------------------- 拼接单条命令结果到最终响应 --------------------------
-        int written = sprintf(response + total_written, "%s", single_resp);
-        total_written += written;
-    }
-
-    return total_written; // 返回最终响应的总长度
+         if (!flag_load && flag_multi) written = sprintf(response + total_written, "%s", single_resp);
+         else{
+            written = sprintf(response, "%s", single_resp);
+         }
+         total_written += written;
+         //    if (!flag_load) {
+         //    if (flag_multi) {
+         //       // 批量模式：追加
+         //       size_t len = strlen(single_resp);
+         //       memcpy(response + total_written, single_resp, len);
+         //       response[total_written + len] = '\0';  // 确保结束
+         //       total_written += len;
+         //    } else {
+         //       // 单条模式：直接覆盖 response 为当前响应
+         //       size_t len = strlen(single_resp);
+         //       memcpy(response, single_resp, len);
+         //       response[len] = '\0';
+         //       total_written = len;
+         //       // 单条模式下，后续命令不应再处理（或继续处理粘包）
+         //    }
+         // }
+      }
+        if(flag_load) flag_load = !flag_load;
+        if(flag_article) flag_article = !flag_article;
+        if(flag_multi) flag_multi = !flag_multi;
+        return total_written; // 返回最终响应的总长度
 }
 
 
@@ -787,20 +773,25 @@ int init_kvengine(void){
 
 int dest_kvengine(void){
 #if ENABLE_ARRAY
-    kvs_array_destory(&global_array);
+    kvs_array_destroy(&global_array);
 #endif
 #if ENABLE_RBTREE
-    kvs_rbtree_destory(&global_rbtree);
+    kvs_rbtree_destroy(&global_rbtree);
 #endif
 #if ENABLE_HASH
-    kvs_hash_destory(&global_hash);
+    kvs_hash_destroy(&global_hash);
 #endif
 #if ENABLE_SKIPTABLE
     kvs_skiptable_destroy(&global_skiptable);
 #endif  
 }
 
-
+static void handle_exit(int signum) {
+    if (!g_res_mode && !flag_article){
+      per_save_snapshot();} 
+    dest_kvengine();      // 释放资源
+    exit(0);  // 正常退出
+}
 
 /*
 *msg:request message
@@ -817,14 +808,14 @@ void main(int argc, char *argv[]){
     }
     int port = atoi(argv[1]); // 转成整数  
     //0->snapshot 1->journal
+    
     g_res_mode = atoi(argv[2]);
-
     init_kvengine();
     master_init(2050); 
     int kv_ret;
     if (!g_res_mode) kv_ret = per_load_snapshot();
     else  kv_ret = journal_replay();
-    
+    signal(SIGINT, handle_exit);    // 捕获Ctrl+C
     #if REACTOR_MAIN 
     reactor_main(port,kvs_protocol);
     #endif

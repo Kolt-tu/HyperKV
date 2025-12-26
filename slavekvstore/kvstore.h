@@ -19,12 +19,12 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+int kvs_protocol(char *msg,int length,char *response);
 
 #define REACTOR_MAIN    1
 #define HOOK_MAIN       0
 #define URING_MAIN      0
 
-#define KVS_MAX_TOKENS   128
 #define ENABLE_ARRAY     1
 #define ENABLE_RBTREE    1
 #define ENABLE_HASH      1
@@ -33,10 +33,9 @@
 #define SNAPSHOT_RES     1
 #define JOURNAL_RES      1
 // 
-#define CHUNK_SIZE       512
-#define MAX_MULTI_CMDS   1000
-#define MAX_MULTI_LINE   4096   // 单条命令最大长度
- 
+#define KVS_MAX_TOKENS   3
+#define MAX_SINGLE_LINE   1001000   //命令最大长度
+
 #define BUF_SIZE 8192          // 缓冲区大小，可根据需求调整
 #define MASTER_IP "192.168.134.130"
 

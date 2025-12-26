@@ -39,7 +39,6 @@ int U_init_server(unsigned short port) {
 
 
 #define ENTRIES_LENGTH		1024
-#define BUFFER_LENGTH		1024
 
 int set_event_recv(struct io_uring *ring, int sockfd,
 				      void *buf, size_t len, int flags) {

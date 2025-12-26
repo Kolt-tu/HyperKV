@@ -5,8 +5,8 @@
 #ifndef __SERVER_H__
 #define __SERVER_H__
 
-#define BUFFER_LENGTH		1024
-
+#define BUFFER_LENGTH		16384
+#define BUFFER_INITIAL_SIZE 16384
 #define ENABLE_HTTP         0
 #define ENABLE_WEBSOCKET    0
 #define ENABLE_KVSTORE      1
@@ -18,25 +18,26 @@ typedef int (*RCALLBACK)(int fd);
 
 
 struct conn {
-	int fd;
+    int fd;
+    char *rbuffer; 
+    int rlength; 
+    int rsize;    
 
-	char rbuffer[BUFFER_LENGTH];
-	int rlength;
+    char *wbuffer;
+    int wlength;
+    int wsize;     
 
-	char wbuffer[BUFFER_LENGTH];
-	int wlength;
+    RCALLBACK send_callback;
 
-	RCALLBACK send_callback;
+    union {
+        RCALLBACK recv_callback;
+        RCALLBACK accept_callback;
+    } r_action;
 
-	union {
-		RCALLBACK recv_callback;
-		RCALLBACK accept_callback;
-	} r_action;
-
-	int status;
+    int status;
 #if 1 // websocket
-	char *payload;
-	char mask[4];
+    char *payload;
+    char mask[4];
 #endif
 };
 
