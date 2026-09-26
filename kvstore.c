@@ -244,7 +244,7 @@ void journal_append(const char *op, const char *key, const char *value) {
     if (!journal_fp) journal_init();
 
     // 1. 构造 RESP 格式命令
-    char resp_buf[MAX_SINGLE_LINE] = {0};  // 足够容纳 RESP 格式
+    static char resp_buf[MAX_SINGLE_LINE];
     int resp_len = build_resp_command(op, key, value, resp_buf, sizeof(resp_buf));
     if (resp_len < 0) {
         fprintf(stderr, "journal_append: build RESP command failed (code: %d)\n", resp_len);
@@ -321,7 +321,7 @@ int kvs_protocol_filter(char *tokens[],int count,char *response){
    char *key = tokens[1];
    char *value = tokens[2];
    char *result = NULL;
-   char escaped_result[MAX_SINGLE_LINE] = {0};
+   static char escaped_result[MAX_SINGLE_LINE];  // 单线程reactor，static即可，避免每次1MB清零
    switch(cmd){
 #if ENABLE_ARRAY
     case KVS_CMD_SET:
@@ -689,11 +689,10 @@ int kvs_protocol(char *msg, int length, char *response) {
     int total_written = 0;  
     int written = 0;
     // 为命令元素分配缓冲区（支持特殊字符）
-    char cmd_elements[KVS_MAX_TOKENS][MAX_SINGLE_LINE];
+    static char cmd_elements[KVS_MAX_TOKENS][MAX_SINGLE_LINE];  // 3MB，不要放栈上、不要每次清零
     char *cmd_tokens[KVS_MAX_TOKENS];
     for (int i = 0; i < KVS_MAX_TOKENS; i++) {
         cmd_tokens[i] = cmd_elements[i];
-        memset(cmd_elements[i], 0, MAX_SINGLE_LINE); 
     }
 
     // -------------------------- 循环解析多条RESP命令 --------------------------
@@ -703,7 +702,7 @@ int kvs_protocol(char *msg, int length, char *response) {
         if (p >= msg_end) break; // 已到消息末尾，退出循环
 
         // 解析单条RESP数组命令
-        memset(cmd_elements, 0, sizeof(cmd_elements)); // 清空命令缓冲区
+        // 不再 memset：resp_parse_bulk_string 会写入 '\0'
         int cmd_count = resp_parse_array(&p, msg_end, cmd_tokens, KVS_MAX_TOKENS, MAX_SINGLE_LINE);
         
         // 处理单条命令解析失败
@@ -716,7 +715,7 @@ int kvs_protocol(char *msg, int length, char *response) {
         // -------------------------- 执行单条命令 --------------------------
       
          // 在解析并执行单条命令前添加
-         char single_resp[MAX_SINGLE_LINE] = {0};
+         static char single_resp[MAX_SINGLE_LINE];
          kvs_protocol_filter(cmd_tokens, cmd_count, single_resp);
 
          if (!flag_load && flag_multi) written = sprintf(response + total_written, "%s", single_resp);
