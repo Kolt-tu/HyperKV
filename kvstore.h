@@ -15,7 +15,7 @@
 #include "masterserver.h"
 #include <unistd.h>  // 用于 fsync、fileno 等函数
 #include <ctype.h>  //isspace清洗命令行尾空白
-int kvs_protocol(char *msg,int length,char *response);
+int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);
 
 #define REACTOR_MAIN    1
 #define HOOK_MAIN       0
@@ -30,8 +30,13 @@ int kvs_protocol(char *msg,int length,char *response);
 #define SNAPSHOT_RES     1
 #define JOURNAL_RES      1
 // 
-#define KVS_MAX_TOKENS   3
-#define MAX_SINGLE_LINE   1001000   //命令最大长度
+#define KVS_MAX_ARGS        16                   // 一条命令最多参数个数
+#define KVS_MAX_BULK_LEN    (512 * 1024 * 1024)  // 单个参数最大 512MB（与 Redis 一致）
+#define KVS_MAX_INLINE_LEN  (64 * 1024)          // 内联命令（PING\r\n 这种）单行最大 64KB
+
+// 普通 SET/GET/DEL/MOD/EXIST 使用哪个引擎：0=array 1=rbtree 2=hash 3=skiptable
+// array 查找是 O(n)，用 redis-benchmark -r 压大量随机 key 时建议改成 2（hash）
+#define KVS_DEFAULT_ENGINE  0
 
 void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);

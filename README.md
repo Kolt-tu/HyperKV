@@ -188,3 +188,97 @@ make
 ```bash
 +2\r\n$3\r\nGET\r\n$18\r\narticle_3b8d1f6a\r\n\r\n
 ```
+
+## 3. 兼容 Redis 协议（redis-cli / hiredis / redis-benchmark）
+
+### 3.1 协议说明
+
+请求使用标准 RESP 协议，也支持内联命令（`PING\r\n`、`SET k v\r\n`）：
+
+```
+*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n
+```
+
+回复与 Redis 一致：
+
+| 场景 | 回复 |
+|---|---|
+| SET / MOD 成功 | `+OK\r\n` |
+| GET 命中 | `$5\r\nvalue\r\n` |
+| GET 不存在 | `$-1\r\n` |
+| DEL / EXIST | `:1\r\n` 或 `:0\r\n` |
+| 错误 | `-ERR ...\r\n` |
+
+### 3.2 支持的命令
+
+| 命令 | 说明 |
+|---|---|
+| SET / GET / DEL / MOD / EXIST(S) | 默认引擎（array，可在 kvstore.h 修改 `KVS_DEFAULT_ENGINE`） |
+| RSET / RGET / RDEL / RMOD / REXIST | 红黑树 |
+| HSET / HGET / HDEL / HMOD / HEXIST | 哈希表 |
+| SSET / SGET / SDEL / SMOD / SEXIST | 跳表 |
+| SAVE | 立即全量持久化到 snapshot.txt |
+| PING / ECHO | 连通性测试 |
+| COMMAND / CONFIG GET / SELECT | 兼容 redis-cli、redis-benchmark 启动时发送的命令 |
+
+SET 对已存在的 key 会覆盖（与 Redis 一致）；MOD 只修改已存在的 key，不存在返回 `-ERR no such key`。
+
+### 3.3 实现要点
+
+- **半包**：解析函数返回已消费的字节数，数据不完整时不执行、不丢弃，留在接收缓冲区等下一次 recv。
+- **pipeline**：一次收到多条命令时依次执行，回复按顺序追加到发送缓冲区。
+- **大 key / 大 value**：接收缓冲区按需翻倍扩容；一次 send 发不完时记录发送位置，等下一次 EPOLLOUT 继续发送。单个参数最大 512MB。
+- **零拷贝解析**：参数直接指向接收缓冲区，只把参数末尾的 `\r` 改成 `\0`。
+
+### 3.4 测试
+
+客户端机器安装 Redis 工具和 hiredis：
+
+```bash
+sudo apt install -y redis-tools libhiredis-dev
+```
+
+**redis-cli：**
+
+```bash
+redis-cli -h 192.168.127.128 -p 2000
+192.168.127.128:2000> set name tu
+OK
+192.168.127.128:2000> get name
+"tu"
+192.168.127.128:2000> hset k1 v1
+OK
+192.168.127.128:2000> save
+OK
+```
+
+**hiredis：**
+
+```bash
+gcc -o hiredis_test hiredis_test.c -lhiredis
+./hiredis_test 192.168.127.128 2000
+```
+
+**redis-benchmark：**
+
+```bash
+redis-benchmark -h 192.168.127.128 -p 2000 -t set,get -n 100000 -c 50 -q        # 50 并发
+redis-benchmark -h 192.168.127.128 -p 2000 -t set,get -n 100000 -c 50 -P 16 -q  # pipeline 16
+redis-benchmark -h 192.168.127.128 -p 2000 -t set,get -n 10000 -d 1048576 -q    # 1MB value
+```
+
+**Testcase：**
+
+```bash
+gcc -O2 -o Testcase slavekvstore/Testcase.c
+./Testcase 192.168.127.128 2000 1   # 功能测试（四个引擎 + pipeline + 管理命令）
+./Testcase 192.168.127.128 2000 2   # 长文章（需要 article.txt）
+./Testcase 192.168.127.128 2000 3   # 大 key / 大 value（1KB ~ 10MB，逐字节比对）
+./Testcase 192.168.127.128 2000 0   # 四个引擎各 10w 次 SET 的 QPS
+```
+
+### 3.5 已知限制
+
+- key/value 以 C 字符串存储，不支持内容中包含 `\0` 字节。
+- hook（NtyCo 协程）模式下单连接可用，多连接并发时会卡住（NtyCo 调度问题）；默认使用 reactor 模式，io_uring 模式也已测试通过。
+- 从机（slavekvstore）暂未同步修改，主从复制在后续步骤统一改造。

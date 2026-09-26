@@ -6,67 +6,47 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
-#include <errno.h>
 #include <sys/time.h>
 
 
 #include "server.h"
 
 
-#define CONNECTION_SIZE			1024 // 1024 * 1024
+#define CONNECTION_SIZE			4096   // 支持的最大 fd 值（redis-benchmark -c 并发连接数不要超过它）
 
 #define MAX_PORTS			1
 
 #define TIME_SUB_MS(tv1, tv2)  ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
 
 
-
-int kvs_request(struct conn *c){
-        //printf("recv %d :%s\n",c->rlength,c->rbuffer);
-        c->wlength=kvs_handler(c->rbuffer,c->rlength,c->wbuffer);
-}
-
-
-int kvs_response(struct conn *c){
-    
-}
-
 int accept_cb(int fd);
 int recv_cb(int fd);
 int send_cb(int fd);
 
 
-
 int epfd = 0;
 struct timeval begin;
 
-
-
 struct conn conn_list[CONNECTION_SIZE] = {0};
-// fd
 
 
 int set_event(int fd, int event, int flag) {
-
+	struct epoll_event ev;
+	ev.events = event;
+	ev.data.fd = fd;
 	if (flag) {  // non-zero add
-
-		struct epoll_event ev;
-		ev.events = event;
-		ev.data.fd = fd;
-		epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
-
-	} else {  // zero mod
-
-		struct epoll_event ev;
-		ev.events = event;
-		ev.data.fd = fd;
-		epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
-		
+		return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+	} else {     // zero mod
+		return epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
 	}
-	
+}
 
+static void set_nonblock(int fd) {
+	int flags = fcntl(fd, F_GETFL, 0);
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 void conn_buffer_init(struct conn *c) {
@@ -77,48 +57,36 @@ void conn_buffer_init(struct conn *c) {
     c->wsize = BUFFER_INITIAL_SIZE;
     c->wbuffer = (char*)malloc(c->wsize);
     c->wlength = 0;
+    c->wpos = 0;
 }
 
 void conn_buffer_free(struct conn *c) {
-    if (c->rbuffer) {
-        free(c->rbuffer);
-        c->rbuffer = NULL;
-    }
-    if (c->wbuffer) {
-        free(c->wbuffer);
-        c->wbuffer = NULL;
-    }
-    c->rsize = 0;
-    c->rlength = 0;
-    c->wsize = 0;
-    c->wlength = 0;
+    free(c->rbuffer);
+    free(c->wbuffer);
+    c->rbuffer = NULL;
+    c->wbuffer = NULL;
+    c->rsize = c->rlength = 0;
+    c->wsize = c->wlength = c->wpos = 0;
 }
 
-
-void conn_buffer_resize_read(struct conn *c, int needed) {
-    if (c->rsize - c->rlength < needed) {
-        int new_size = c->rsize * 2;
-        // Ensure new size is enough
-        while (new_size - c->rlength < needed) {
-            new_size *= 2;
-        }
-        c->rbuffer = (char*)realloc(c->rbuffer, new_size);
-        c->rsize = new_size;
-        // printf("fd: %d resize rbuffer to %d\n", c->fd, c->rsize);
-    }
+// 保证 rbuffer 至少还有 needed 字节空闲（大 value 会让 rbuffer 翻倍增长）
+int conn_buffer_resize_read(struct conn *c, int needed) {
+    if (c->rsize - c->rlength >= needed) return 0;
+    int new_size = c->rsize * 2;
+    while (new_size - c->rlength < needed) new_size *= 2;
+    char *p = (char*)realloc(c->rbuffer, new_size);
+    if (!p) return -1;
+    c->rbuffer = p;
+    c->rsize = new_size;
+    return 0;
 }
 
-
-void conn_buffer_resize_write(struct conn *c, int needed) {
-    if (c->wsize < needed) {
-        int new_size = c->wsize * 2;
-        while (new_size < needed) {
-            new_size *= 2;
-        }
-        c->wbuffer = (char*)realloc(c->wbuffer, new_size);
-        c->wsize = new_size;
-    }
+static void conn_close(int fd) {
+    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+    close(fd);
+    conn_buffer_free(&conn_list[fd]);
 }
+
 int event_register(int fd, int event) {
     if (fd < 0) return -1;
 
@@ -129,14 +97,12 @@ int event_register(int fd, int event) {
     if (conn_list[fd].rbuffer == NULL) {
         conn_buffer_init(&conn_list[fd]);
     } else {
-      
         conn_list[fd].rlength = 0;
         conn_list[fd].wlength = 0;
-        memset(conn_list[fd].rbuffer, 0, conn_list[fd].rsize);
-        memset(conn_list[fd].wbuffer, 0, conn_list[fd].wsize);
+        conn_list[fd].wpos = 0;
     }
 
-    set_event(fd, event, 1);
+    return set_event(fd, event, 1);
 }
 
 
@@ -147,25 +113,25 @@ int accept_cb(int fd) {
 	socklen_t len = sizeof(clientaddr);
 
 	int clientfd = accept(fd, (struct sockaddr*)&clientaddr, &len);
-	//printf("accept finshed: %d\n", clientfd);
 	if (clientfd < 0) {
 		printf("accept errno: %d --> %s\n", errno, strerror(errno));
 		return -1;
 	}
-	
-	event_register(clientfd, EPOLLIN);  // | EPOLLET
+	if (clientfd >= CONNECTION_SIZE) {
+		printf("too many connections, fd %d >= %d\n", clientfd, CONNECTION_SIZE);
+		close(clientfd);
+		return -1;
+	}
+
+	set_nonblock(clientfd);
+	event_register(clientfd, EPOLLIN);
 
 	if ((clientfd % 1000) == 0) {
-
 		struct timeval current;
 		gettimeofday(&current, NULL);
-
 		int time_used = TIME_SUB_MS(current, begin);
 		memcpy(&begin, &current, sizeof(struct timeval));
-		
-
 		printf("accept finshed: %d, time_used: %d\n", clientfd, time_used);
-
 	}
 
 	return 0;
@@ -175,51 +141,44 @@ int accept_cb(int fd) {
 int recv_cb(int fd) {
     struct conn *c = &conn_list[fd];
 
-    // 1. Expand buffer if running low on space (e.g., less than 4KB left)
-    conn_buffer_resize_read(c, 4096);
+    // 1. 保证至少有 16KB 空闲再 recv
+    if (conn_buffer_resize_read(c, 16384) < 0) {
+        conn_close(fd);
+        return 0;
+    }
 
-    // 2. Recv into the buffer at the current offset (rlength)
-    //    We do NOT memset 0 the whole buffer here anymore.
-    int count = recv(fd, c->rbuffer + c->rlength, c->rsize - c->rlength - 1, 0);
-
-    if (count == 0) { // disconnect
-        printf("client disconnect: %d\n", fd);
-        close(fd);
-        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-        conn_buffer_free(c); // Free memory
+    // 2. 接在上次没处理完的数据（半包）后面继续收
+    int count = recv(fd, c->rbuffer + c->rlength, c->rsize - c->rlength, 0);
+    if (count == 0) {                 // 对端关闭
+        conn_close(fd);
         return 0;
     } else if (count < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; // Non-blocking wait
-        printf("count: %d, errno: %d, %s\n", count, errno, strerror(errno));
-        close(fd);
-        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-        conn_buffer_free(c); // Free memory
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        conn_close(fd);
+        return 0;
+    }
+    c->rlength += count;
+
+#if ENABLE_KVSTORE
+    // 3. 解析并执行所有完整命令，回复追加到 wbuffer
+    int consumed = kvs_handler(c->rbuffer, c->rlength, &c->wbuffer, &c->wlength, &c->wsize);
+    if (consumed < 0) {               // 协议错误：尽量把错误信息发出去，然后断开
+        if (c->wlength > c->wpos) send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, 0);
+        conn_close(fd);
         return 0;
     }
 
-    // 3. Update length
-    c->rlength += count;
-    c->rbuffer[c->rlength] = '\0'; // Safety null-terminator
-
-    // 4. Prepare Write Buffer (Heuristic: make it at least as big as read buffer)
-    conn_buffer_resize_write(c, c->rlength * 2 > BUFFER_INITIAL_SIZE ? c->rlength * 2 : BUFFER_INITIAL_SIZE);
-
-    // 5. Call Handler
-    // Note: kvs_handler (kvs_protocol) will parse the buffer.
-    // If you implemented a robust parser, checking "complete packet" would happen here.
-    // For now, we assume the dynamic buffer caught the whole message or we try to parse what we have.
-#if ENABLE_KVSTORE
-    // Only try to handle if we have data. 
-    // Ideally, kvs_handler should return "0" if packet is incomplete. 
-    // Currently, we just execute.
-    c->wlength = kvs_handler(c->rbuffer, c->rlength, c->wbuffer);
+    // 4. 已处理的数据移走，只保留末尾不完整的半包
+    if (consumed > 0) {
+        c->rlength -= consumed;
+        if (c->rlength > 0) memmove(c->rbuffer, c->rbuffer + consumed, c->rlength);
+    }
 #endif
 
-    // 6. If we generated a response, get ready to send
-    if (c->wlength > 0) {
+    // 5. 有回复就切到写事件
+    if (c->wlength > c->wpos) {
         set_event(fd, EPOLLOUT, 0);
     }
-
     return count;
 }
 
@@ -227,31 +186,22 @@ int recv_cb(int fd) {
 int send_cb(int fd) {
     struct conn *c = &conn_list[fd];
 
-    // ... (Your existing WebSocket/HTTP logic if needed, omitted for brevity) ...
-
-    int count = 0;
-    if (c->wlength > 0) {
-        count = send(fd, c->wbuffer, c->wlength, 0);
+    if (c->wlength > c->wpos) {
+        int count = send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, 0);
+        if (count < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+            conn_close(fd);
+            return 0;
+        }
+        c->wpos += count;
+        if (c->wpos < c->wlength) return count;   // 没发完（大 value），保持 EPOLLOUT 下次继续
     }
 
-    if (count < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-        close(fd);
-        conn_buffer_free(c);
-        return 0;
-    }
-
-    // SUCCESSFUL SEND: Now we are ready for the next request.
-    // Reset Read Buffer for the next command
-    c->rlength = 0;
+    // 全部发完：清空发送缓冲区，回到读事件
     c->wlength = 0;
-    
-    // Optional: We don't free here, we keep the expanded buffer 
-    // for performance on the next large request.
-    
-    set_event(fd, EPOLLIN, 0); // Wait for next request
-
-    return count;
+    c->wpos = 0;
+    set_event(fd, EPOLLIN, 0);
+    return 0;
 }
 
 
@@ -259,70 +209,54 @@ int R_init_server(unsigned short port) {
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 
+	int opt = 1;   // 服务重启后可以立刻复用端口，不用等 TIME_WAIT
+	setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
 	struct sockaddr_in servaddr;
+	memset(&servaddr, 0, sizeof(servaddr));
 	servaddr.sin_family = AF_INET;
 	servaddr.sin_addr.s_addr = htonl(INADDR_ANY); // 0.0.0.0
-	servaddr.sin_port = htons(port); // 0-1023, 
+	servaddr.sin_port = htons(port);
 
 	if (-1 == bind(sockfd, (struct sockaddr*)&servaddr, sizeof(struct sockaddr))) {
 		printf("bind failed: %s\n", strerror(errno));
+		exit(1);
 	}
 
-	listen(sockfd, 10);
-	printf("listen finshed: %d\n", sockfd); // 3 
+	listen(sockfd, 1024);   // redis-benchmark 会瞬间建立几十个连接，backlog 不能太小
+	printf("listen finshed: %d, port: %d\n", sockfd, port);
 
 	return sockfd;
-
 }
 
-int reactor_main(unsigned short port,msg_handler handler) {
-    kvs_handler=handler;
+int reactor_main(unsigned short port, msg_handler handler) {
+    kvs_handler = handler;
 
 	epfd = epoll_create(1);
 
-	int i = 0;
-
-	for (i = 0;i < MAX_PORTS;i ++) {
-		
+	for (int i = 0; i < MAX_PORTS; i++) {
 		int sockfd = R_init_server(port + i);
-		
 		conn_list[sockfd].fd = sockfd;
 		conn_list[sockfd].r_action.recv_callback = accept_cb;
-		
 		set_event(sockfd, EPOLLIN, 1);
 	}
 
 	gettimeofday(&begin, NULL);
 
+	struct epoll_event events[1024];
 	while (1) { // mainloop
 
-		struct epoll_event events[1024] = {0};
 		int nready = epoll_wait(epfd, events, 1024, -1);
 
-		int i = 0;
-		for (i = 0;i < nready;i ++) {
-
+		for (int i = 0; i < nready; i++) {
 			int connfd = events[i].data.fd;
 
-#if 0
-			if (events[i].events & EPOLLIN) {
+			if (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
 				conn_list[connfd].r_action.recv_callback(connfd);
 			} else if (events[i].events & EPOLLOUT) {
 				conn_list[connfd].send_callback(connfd);
 			}
-
-#else 
-			if (events[i].events & EPOLLIN) {
-				conn_list[connfd].r_action.recv_callback(connfd);
-			} 
-
-			if (events[i].events & EPOLLOUT) {
-				conn_list[connfd].send_callback(connfd);
-			}
-#endif
 		}
-
 	}
-	
-
+	return 0;
 }
