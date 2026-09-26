@@ -2,6 +2,55 @@
 
 ## 1. 使用说明
 
+### 1.0 环境依赖
+
+测试环境：Ubuntu 20.04，内核 5.4 及以上（io_uring 需要）。
+
+| 依赖 | 用途 | 安装方式 |
+|---|---|---|
+| build-essential | gcc、make 等编译工具 | apt |
+| git | 拉取代码和子模块 | apt |
+| libjemalloc-dev | 内存分配器（链接后替换系统 malloc） | apt |
+| liburing | io_uring 网络/落盘 | Ubuntu 22.04+ 用 apt；20.04 源里没有，需源码编译 |
+| NtyCo | 协程库（hook 模式使用） | 项目子模块，随项目编译 |
+
+#### 方式一：一键安装（推荐）
+
+克隆仓库后，在项目根目录执行：
+
+```bash
+bash install_deps.sh
+```
+
+脚本会自动安装上述依赖、编译子模块和主机程序。
+
+#### 方式二：手动安装
+
+```bash
+sudo apt update
+sudo apt install -y build-essential git libjemalloc-dev
+
+# Ubuntu 22.04 及以上：
+sudo apt install -y liburing-dev
+
+# Ubuntu 20.04（源里没有 liburing-dev，需源码编译）：
+git clone --depth 1 --branch liburing-2.5 https://github.com/axboe/liburing.git
+cd liburing
+./configure --prefix=/usr
+make -j$(nproc)
+sudo make install
+sudo ldconfig
+cd ..
+```
+
+检查是否安装成功：
+
+```bash
+gcc --version
+make --version
+ls /usr/include/liburing.h
+```
+
 ### 1.1 克隆仓库
 
 ```bash

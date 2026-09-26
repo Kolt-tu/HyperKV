@@ -1,0 +1,17 @@
+# 编译产物（每台机器自己编译）
+kvstore
+slavekvstore/kvstore_slave
+slavekvstore/slaveserver
+Testcase
+slavekvstore/Testcase
+echo_client
+echo_server
+submodule/objs/
+submodule/bin/
+*.o
+
+# 运行时数据（每台机器自己的）
+journal.txt
+snapshot.txt
+slavekvstore/journal_slave.txt
+slavekvstore/snapshot_slave.txt
