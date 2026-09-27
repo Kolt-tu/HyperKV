@@ -247,7 +247,13 @@ int reactor_main(const char *ip, unsigned short port, msg_handler handler) {
 	struct epoll_event events[1024];
 	while (1) { // mainloop
 
-		int nready = epoll_wait(epfd, events, 1024, -1);
+		int timeout = kvs_before_sleep();      // 提交 journal 落盘、检查退出信号
+		int nready = epoll_wait(epfd, events, 1024, timeout);
+		if (nready < 0) {
+			if (errno == EINTR) continue;      // 被信号打断（例如 Ctrl+C），回到循环开头处理
+			LOG_ERROR("epoll_wait failed: %s", strerror(errno));
+			continue;
+		}
 
 		for (int i = 0; i < nready; i++) {
 			int connfd = events[i].data.fd;

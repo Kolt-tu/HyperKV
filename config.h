@@ -20,6 +20,7 @@ typedef struct {
     int  persistence;           // KVS_PERSIST_SNAPSHOT / KVS_PERSIST_JOURNAL
     char snapshot_file[256];
     char journal_file[256];
+    int  journal_fsync;         // JOURNAL_FSYNC_ALWAYS / EVERYSEC / NO
 
     // 主从
     int  role;                  // KVS_ROLE_MASTER / KVS_ROLE_SLAVE

@@ -59,6 +59,10 @@ int ws_response(struct conn *c);
 static msg_handler kvs_handler;
 
 #endif
+// 由 kvstore 提供：网络层每轮等待事件之前调用（处理退出信号、提交 journal 落盘）
+// 返回值为本轮等待的超时毫秒数，-1 表示无限等待
+int kvs_before_sleep(void);
+
 // ip：监听地址（如 "0.0.0.0"），port：监听端口
 int reactor_main(const char *ip, unsigned short port, msg_handler handler);
 int hook_main(const char *ip, unsigned short port, msg_handler handler);

@@ -1,5 +1,6 @@
 #include "config.h"
 #include "log.h"
+#include "journal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@ void config_set_default(void) {
     g_config.persistence = KVS_PERSIST_SNAPSHOT;
     strcpy(g_config.snapshot_file, "snapshot.txt");
     strcpy(g_config.journal_file, "journal.txt");
+    g_config.journal_fsync = JOURNAL_FSYNC_EVERYSEC;
     g_config.role = KVS_ROLE_MASTER;
     g_config.repl_port = 2050;
     strcpy(g_config.master_ip, "127.0.0.1");
@@ -92,6 +94,12 @@ static const char *config_apply(const char *key, const char *val) {
         if (!val[0]) return "不能为空";
         return copy_str(g_config.journal_file, sizeof(g_config.journal_file), val) ? "路径太长" : NULL;
     }
+    if (strcasecmp(key, "journal_fsync") == 0) {
+        int p = journal_fsync_from_string(val);
+        if (p < 0) return "只能是 always / everysec / no";
+        g_config.journal_fsync = p;
+        return NULL;
+    }
     if (strcasecmp(key, "role") == 0) {
         if (strcasecmp(val, "master") == 0)     g_config.role = KVS_ROLE_MASTER;
         else if (strcasecmp(val, "slave") == 0) g_config.role = KVS_ROLE_SLAVE;
@@ -149,9 +157,9 @@ void config_log(void) {
     LOG_INFO("config: bind=%s port=%d loglevel=%s logfile=%s",
              g_config.bind, g_config.port, log_level_to_string(g_config.loglevel),
              g_config.logfile[0] ? g_config.logfile : "(stdout)");
-    LOG_INFO("config: persistence=%s snapshot_file=%s journal_file=%s",
+    LOG_INFO("config: persistence=%s snapshot_file=%s journal_file=%s journal_fsync=%s",
              g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot",
-             g_config.snapshot_file, g_config.journal_file);
+             g_config.snapshot_file, g_config.journal_file, journal_fsync_to_string(g_config.journal_fsync));
     if (g_config.role == KVS_ROLE_MASTER) {
         LOG_INFO("config: role=master repl_port=%d", g_config.repl_port);
     } else {
@@ -167,6 +175,7 @@ int config_get(const char *name, char *out, int outlen) {
     if (strcasecmp(name, "persistence") == 0)   return snprintf(out, outlen, "%s", g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot"), 0;
     if (strcasecmp(name, "snapshot_file") == 0) return snprintf(out, outlen, "%s", g_config.snapshot_file), 0;
     if (strcasecmp(name, "journal_file") == 0)  return snprintf(out, outlen, "%s", g_config.journal_file), 0;
+    if (strcasecmp(name, "journal_fsync") == 0) return snprintf(out, outlen, "%s", journal_fsync_to_string(g_config.journal_fsync)), 0;
     if (strcasecmp(name, "role") == 0)          return snprintf(out, outlen, "%s", g_config.role == KVS_ROLE_SLAVE ? "slave" : "master"), 0;
     if (strcasecmp(name, "repl_port") == 0)     return snprintf(out, outlen, "%d", g_config.repl_port), 0;
     if (strcasecmp(name, "master_ip") == 0)     return snprintf(out, outlen, "%s", g_config.master_ip), 0;

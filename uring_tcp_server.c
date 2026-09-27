@@ -112,10 +112,16 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 
 	while (1) {
 
+		int timeout = kvs_before_sleep();      // 提交 journal 落盘、检查退出信号
 		io_uring_submit(&ring);
 
 		struct io_uring_cqe *cqe;
-		io_uring_wait_cqe(&ring, &cqe);
+		if (timeout < 0) {
+			io_uring_wait_cqe(&ring, &cqe);
+		} else {
+			struct __kernel_timespec ts = { .tv_sec = timeout / 1000, .tv_nsec = (timeout % 1000) * 1000000LL };
+			io_uring_wait_cqe_timeout(&ring, &cqe, &ts);   // 超时或被信号打断都会返回，下面 peek 不到就进入下一轮
+		}
 
 		struct io_uring_cqe *cqes[128];
 		int nready = io_uring_peek_batch_cqe(&ring, cqes, 128);  // epoll_wait

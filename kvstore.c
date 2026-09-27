@@ -273,28 +273,16 @@ static int per_load_file(const char *path) {
 int per_load_snapshot(void) { return per_load_file(g_config.snapshot_file); }
 int journal_replay(void)    { return per_load_file(g_config.journal_file); }
 
-static FILE *journal_fp = NULL;
-void journal_init(){
-    journal_fp = fopen(g_config.journal_file, "ab");   // 追加写
-    if (!journal_fp) {
-        LOG_ERROR("open %s failed: %s", g_config.journal_file, strerror(errno));
-        exit(1);
-    }
-}
-
-// 增量持久化：写本地 journal + 广播给从机
+// 增量持久化：命令编码成 RESP 后交给 journal 模块（只拷贝进内存缓冲区，由 io_uring 异步落盘），再广播给从机
 void journal_append(const char *op, const char *key, const char *value) {
     if (!key || key[0] == '\0') return;
-    if (!journal_fp) journal_init();
 
-    resp_write_cmd(journal_fp, op, key, value);
-    fflush(journal_fp);
-    fsync(fileno(journal_fp));   // TODO(第6步)：每条都 fsync 很慢，后面改成 io_uring/后台线程批量落盘
-
-    static char *bcast = NULL;
-    static int   bcast_cap = 0;
-    int n = resp_encode_cmd(&bcast, &bcast_cap, op, key, value);
-    if (n > 0) broadcast_to_slaves(bcast, n);
+    static char *buf = NULL;
+    static int   buf_cap = 0;
+    int n = resp_encode_cmd(&buf, &buf_cap, op, key, value);
+    if (n <= 0) return;
+    journal_feed(buf, n);
+    broadcast_to_slaves(buf, n);
 }
 
 /* =====================================================================
@@ -379,6 +367,35 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     }
 
     // ---------- 管理命令 ----------
+    // INFO：运行状态，主要用来观察 journal 的批量写入效果
+    if (strcasecmp(cmd, "INFO") == 0) {
+        char info[1024];
+        int n = snprintf(info, sizeof(info),
+            "# Server\r\n"
+            "role:%s\r\n"
+            "port:%d\r\n"
+            "# Persistence\r\n"
+            "persistence:%s\r\n",
+            g_config.role == KVS_ROLE_SLAVE ? "slave" : "master", g_config.port,
+            g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot");
+        if (g_config.persistence == KVS_PERSIST_JOURNAL) {
+            journal_stats_t st;
+            journal_get_stats(&st);
+            n += snprintf(info + n, sizeof(info) - n,
+                "journal_fsync:%s\r\n"
+                "journal_io_uring:%d\r\n"
+                "journal_commands:%llu\r\n"
+                "journal_writes:%llu\r\n"
+                "journal_fsyncs:%llu\r\n"
+                "journal_bytes_written:%llu\r\n"
+                "journal_pending_bytes:%llu\r\n"
+                "journal_unsynced_bytes:%llu\r\n",
+                journal_fsync_to_string(g_config.journal_fsync), st.io_uring,
+                st.commands, st.writes, st.fsyncs, st.bytes_written,
+                st.pending_bytes, st.unsynced_bytes);
+        }
+        return out_bulk(o, info, n);
+    }
     if (strcasecmp(cmd, "SAVE") == 0) {
         if (argc != 1) return wrong_args(o, cmd);
         if (per_save_snapshot() != 0) return out_error(o, "ERR save failed");
@@ -579,13 +596,34 @@ int dest_kvengine(void){
     return 0;
 }
 
-static void handle_exit(int signum) {
+/*
+ * 退出流程
+ *   信号处理函数里只设置一个标志（信号可能打断任何代码，在里面做文件读写不安全），
+ *   事件循环被信号唤醒后在 kvs_before_sleep 里看到标志，再做真正的退出工作。
+ */
+static volatile sig_atomic_t g_shutdown_signal = 0;
+
+static void handle_exit_signal(int signum) {
+    g_shutdown_signal = signum;
+}
+
+static void kvs_shutdown(int signum) {
+    LOG_INFO("received signal %d, shutting down", signum);
     if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
         per_save_snapshot();   // 快照模式：退出前自动保存一次（也可以随时发 SAVE 命令手动保存）
+    } else {
+        journal_close();       // journal 模式：把缓冲区剩余数据写完并 fsync
     }
-    LOG_INFO("kvstore exit (signal %d)", signum);
     dest_kvengine();
+    LOG_INFO("kvstore exit");
     exit(0);
+}
+
+// 网络层（reactor / io_uring / 协程）每轮等待事件之前调用，返回等待超时毫秒数（-1 表示无限等待）
+int kvs_before_sleep(void) {
+    if (g_shutdown_signal) kvs_shutdown(g_shutdown_signal);
+    if (g_config.persistence == KVS_PERSIST_JOURNAL) return journal_before_sleep();
+    return -1;
 }
 
 
@@ -629,9 +667,19 @@ int main(int argc, char *argv[]){
     if (g_config.persistence == KVS_PERSIST_SNAPSHOT) per_load_snapshot();
     else                                              journal_replay();
 
-    signal(SIGINT, handle_exit);    // Ctrl+C
-    signal(SIGTERM, handle_exit);   // kill
-    signal(SIGPIPE, SIG_IGN);       // 客户端断开后再 send 不会让进程被信号杀死
+    if (g_config.persistence == KVS_PERSIST_JOURNAL &&
+        journal_open(g_config.journal_file, g_config.journal_fsync) != 0) {
+        return -1;
+    }
+
+    // 不设置 SA_RESTART：收到信号时 epoll_wait 立即返回 EINTR，事件循环马上处理退出
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_exit_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);    // Ctrl+C
+    sigaction(SIGTERM, &sa, NULL);   // kill
+    signal(SIGPIPE, SIG_IGN);        // 客户端断开后再 send 不会让进程被信号杀死
 
 #if REACTOR_MAIN
     reactor_main(g_config.bind, g_config.port, kvs_protocol);

@@ -15,6 +15,7 @@
 #include "masterserver.h"
 #include "config.h"
 #include "log.h"
+#include "journal.h"
 #include <unistd.h>  // 用于 fsync、fileno 等函数
 #include <ctype.h>  //isspace清洗命令行尾空白
 int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);

@@ -101,6 +101,17 @@ void server(void *arg) {
 
 
 
+// 协程模式没有显式的事件循环，用一个协程定期调用 kvs_before_sleep（journal 落盘、退出检查）
+static void before_sleep_co(void *arg) {
+	(void)arg;
+	while (1) {
+		int t = kvs_before_sleep();
+		if (t < 0 || t > 10) t = 10;     // 最多 10ms 检查一次
+		if (t == 0) t = 1;
+		nty_coroutine_sleep(t);
+	}
+}
+
 int hook_main(const char *ip, unsigned short port, msg_handler handler) {
 
 	kvs_handler=handler;
@@ -109,6 +120,8 @@ int hook_main(const char *ip, unsigned short port, msg_handler handler) {
 
 	nty_coroutine *co = NULL;
 	nty_coroutine_create(&co, server, NULL);
+	nty_coroutine *bs_co = NULL;
+	nty_coroutine_create(&bs_co, before_sleep_co, NULL);
 
 	nty_schedule_run();
 	return 0;
