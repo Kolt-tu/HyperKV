@@ -12,13 +12,21 @@
 //#define JEMALLOC_MALLOC_DISABLED 1
 #include "server.h"
 #include "mempool.h"
-#include "masterserver.h"
+#include "replication.h"
 #include "config.h"
 #include "log.h"
 #include "journal.h"
 #include <unistd.h>  // 用于 fsync、fileno 等函数
 #include <ctype.h>  //isspace清洗命令行尾空白
 int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);
+
+// 遍历所有数据：op 为恢复该数据用的命令名（SET/RSET/HSET/SSET）
+typedef void (*kvs_visit_fn)(const char *op, const char *key, const char *value, void *arg);
+void kvs_foreach(kvs_visit_fn fn, void *arg);
+// 清空所有数据（调用方需持有 g_data_lock）
+void kvs_flush_all(void);
+int  init_kvengine(void);
+int  dest_kvengine(void);
 
 #define REACTOR_MAIN    1
 #define HOOK_MAIN       0

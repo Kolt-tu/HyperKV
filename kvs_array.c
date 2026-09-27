@@ -19,11 +19,17 @@ int kvs_array_create(kvs_array_t *elm){
 int kvs_array_destroy(kvs_array_t *elm){
     if(!elm) return -1;
     if(elm->table) {
+        // 原来只释放了 table，每个 key/value 字符串都泄漏了
+        for (int i = 0; i < elm->total; i++) {
+            kvs_free(elm->table[i].key);
+            kvs_free(elm->table[i].value);
+        }
         kvs_free(elm->table);
-       // pool_free(elm->table, KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
-        //free(elm->table);
-        return 0;
+        elm->table = NULL;
     }
+    elm->total = 0;
+    elm->idx = 0;
+    return 0;
 }
 
 int kvs_array_set(kvs_array_t *elm, char *key,char *value){

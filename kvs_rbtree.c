@@ -346,18 +346,24 @@ int kvs_rbtree_create(kvs_rbtree_t *elm){
 	return 0;
 }
 
+// 后序遍历释放整棵树（先释放左右子树，再释放自己）
+static void rbtree_free_subtree(kvs_rbtree_t *elm, rbtree_node *node) {
+	if (node == elm->nil) return;
+	rbtree_free_subtree(elm, node->left);
+	rbtree_free_subtree(elm, node->right);
+	kvs_free(node->key);
+	kvs_free(node->value);
+	kvs_free(node);
+}
+
 void kvs_rbtree_destroy(kvs_rbtree_t *elm){
-    if (elm == NULL) return ;
-	rbtree_node *node = NULL;
-	
-	while (!(node = elm->root)) {
-		rbtree_node *mini = rbtree_mini(elm, node);
-		rbtree_node *cur = rbtree_delete(elm, mini);
-		kvs_free(cur);
-	}
-
+    if (elm == NULL || elm->nil == NULL) return ;
+	// 原来写的是 while (!(node = elm->root))：root 永远不为 NULL（指向 nil），
+	// 所以循环一次都没执行，所有节点都泄漏了
+	rbtree_free_subtree(elm, elm->root);
 	kvs_free(elm->nil);
-
+	elm->nil = NULL;
+	elm->root = NULL;
 }
 
 

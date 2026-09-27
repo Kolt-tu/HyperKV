@@ -88,14 +88,19 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 			hashnode_t *tmp = node;
 			node = node->next;
 			hash->nodes[i] = node;
-			
+
+#if ENABLE_KEY_POINTER
+			kvs_free(tmp->key);      // 原来只释放了节点，key/value 字符串泄漏
+			kvs_free(tmp->value);
+#endif
 			kvs_free(tmp);
 			
 		}
 	}
 
 	kvs_free(hash->nodes);
-	
+	hash->nodes = NULL;
+	hash->count = 0;
 }
 
 // 5 + 2

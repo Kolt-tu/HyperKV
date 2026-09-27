@@ -2,6 +2,7 @@
 #include <strings.h>   // strcasecmp
 #include <errno.h>
 #include <sys/time.h>
+#include <stdint.h>
 
 #if ENABLE_ARRAY
  kvs_array_t global_array = {0};
@@ -181,6 +182,44 @@ static int resp_encode_cmd(char **buf, int *cap, const char *op, const char *key
     return n;
 }
 
+/*
+ * 遍历所有引擎的所有数据，每条数据回调一次 fn(op, key, value, arg)
+ * op 是恢复这条数据用的命令名（SET/RSET/HSET/SSET），快照保存、主从全量同步、DBSIZE、DIGEST 都用它
+ */
+#if ENABLE_RBTREE
+static void rbtree_foreach(rbtree_node *node, kvs_visit_fn fn, void *arg) {
+    if (node == global_rbtree.nil) return;
+    rbtree_foreach(node->left, fn, arg);          // 中序遍历，按 key 有序输出
+    fn("RSET", node->key, (char *)node->value, arg);
+    rbtree_foreach(node->right, fn, arg);
+}
+#endif
+
+void kvs_foreach(kvs_visit_fn fn, void *arg) {
+#if ENABLE_ARRAY
+    for (int i = 0; i < global_array.total; i++) {
+        if (global_array.table[i].key) fn("SET", global_array.table[i].key, global_array.table[i].value, arg);
+    }
+#endif
+#if ENABLE_RBTREE
+    rbtree_foreach(global_rbtree.root, fn, arg);
+#endif
+#if ENABLE_HASH
+    for (int i = 0; i < global_hash.max_slots; i++) {
+        for (hashnode_t *node = global_hash.nodes[i]; node; node = node->next) fn("HSET", node->key, node->value, arg);
+    }
+#endif
+#if ENABLE_SKIPTABLE
+    for (skiptable_node_t *cur = global_skiptable.header->forward[0]; cur; cur = cur->forward[0]) {
+        fn("SSET", cur->key, cur->value, arg);
+    }
+#endif
+}
+
+static void snapshot_write_visit(const char *op, const char *key, const char *value, void *arg) {
+    resp_write_cmd((FILE *)arg, op, key, value);
+}
+
 // 全量持久化：先写临时文件再 rename，保证中途崩溃不会破坏旧快照
 int per_save_snapshot(void){
     char tmp_path[300];
@@ -190,37 +229,7 @@ int per_save_snapshot(void){
         LOG_ERROR("open %s failed: %s", tmp_path, strerror(errno));
         return -1;
     }
-
-#if ENABLE_ARRAY
-    for (int i = 0; i < global_array.total; i++) {
-        if (global_array.table[i].key) {
-            resp_write_cmd(fp, "SET", global_array.table[i].key, global_array.table[i].value);
-        }
-    }
-#endif
-#if ENABLE_RBTREE
-    // 中序遍历红黑树
-    auto void rbtree_traverse_save(rbtree_node *node);
-    void rbtree_traverse_save(rbtree_node *node) {
-        if (node == global_rbtree.nil) return;
-        rbtree_traverse_save(node->left);
-        resp_write_cmd(fp, "RSET", node->key, (char *)node->value);
-        rbtree_traverse_save(node->right);
-    }
-    rbtree_traverse_save(global_rbtree.root);
-#endif
-#if ENABLE_HASH
-    for (int i = 0; i < global_hash.max_slots; i++) {
-        for (hashnode_t *node = global_hash.nodes[i]; node; node = node->next) {
-            resp_write_cmd(fp, "HSET", node->key, node->value);
-        }
-    }
-#endif
-#if ENABLE_SKIPTABLE
-    for (skiptable_node_t *cur = global_skiptable.header->forward[0]; cur; cur = cur->forward[0]) {
-        resp_write_cmd(fp, "SSET", cur->key, cur->value);
-    }
-#endif
+    kvs_foreach(snapshot_write_visit, fp);
 
     fflush(fp);            // 用户态缓冲区 -> 内核
     fsync(fileno(fp));     // 内核 -> 磁盘
@@ -273,34 +282,58 @@ static int per_load_file(const char *path) {
 int per_load_snapshot(void) { return per_load_file(g_config.snapshot_file); }
 int journal_replay(void)    { return per_load_file(g_config.journal_file); }
 
-// 增量持久化：命令编码成 RESP 后交给 journal 模块（只拷贝进内存缓冲区，由 io_uring 异步落盘），再广播给从机
-void journal_append(const char *op, const char *key, const char *value) {
+/*
+ * 写命令执行成功后的传播：编码成 RESP 一次，
+ *   journal 模式 -> 交给 journal 模块（io_uring 异步落盘）
+ *   主机         -> 追加给所有在线从机（复制线程异步发送）
+ * 加载数据时、从机上（数据本来就来自主机）都不传播。
+ */
+static void propagate(const char *cmd, const char *key, const char *value) {
+    if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
     if (!key || key[0] == '\0') return;
+
+    char op[16];                 // 统一用大写命令名（redis-cli 里可能敲的是小写 set）
+    int i = 0;
+    for (; cmd[i] && i < (int)sizeof(op) - 1; i++) op[i] = toupper((unsigned char)cmd[i]);
+    op[i] = '\0';
 
     static char *buf = NULL;
     static int   buf_cap = 0;
     int n = resp_encode_cmd(&buf, &buf_cap, op, key, value);
     if (n <= 0) return;
-    journal_feed(buf, n);
-    broadcast_to_slaves(buf, n);
+    if (g_config.persistence == KVS_PERSIST_JOURNAL) journal_feed(buf, n);
+    repl_feed(buf, n);
 }
 
 /* =====================================================================
  * 四、命令执行
  * ===================================================================== */
 
-// 只有写命令、且不是在加载数据时，才需要记录 journal
-static inline bool need_journal(void) {
-    return g_config.persistence == KVS_PERSIST_JOURNAL && !flag_load;
+// 从机只读：客户端发来的写命令直接拒绝（复制线程执行的主机命令除外）
+static inline bool readonly_reject(kvs_out_t *o) {
+    if (g_config.role == KVS_ROLE_SLAVE && !tl_repl_apply) {
+        out_error(o, "READONLY You can't write against a read only replica.");
+        return true;
+    }
+    return false;
 }
 
-// 写 journal / 广播从机时统一用大写命令名（redis-cli 里可能敲的是小写 set）
-static void journal_cmd(const char *cmd, const char *key, const char *value) {
-    char upper[16];
-    int i = 0;
-    for (; cmd[i] && i < (int)sizeof(upper) - 1; i++) upper[i] = toupper((unsigned char)cmd[i]);
-    upper[i] = '\0';
-    journal_append(upper, key, value);
+// DBSIZE / DEBUG DIGEST 用到的遍历回调
+static void count_visit(const char *op, const char *key, const char *value, void *arg) {
+    (void)op; (void)key; (void)value;
+    (*(long long *)arg)++;
+}
+static uint64_t fnv1a(uint64_t h, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
+    return h;
+}
+// 数据摘要：每条数据算一个哈希再异或，与遍历顺序无关。主从数据一致时摘要相同
+static void digest_visit(const char *op, const char *key, const char *value, void *arg) {
+    uint64_t h = 1469598103934665603ULL;
+    h = fnv1a(h, op, strlen(op) + 1);
+    h = fnv1a(h, key, strlen(key) + 1);
+    h = fnv1a(h, value, strlen(value));
+    *(uint64_t *)arg ^= h;
 }
 
 // 在 name 里匹配 "[前缀]基础命令"，返回引擎下标，未匹配返回 -1
@@ -330,12 +363,13 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     // ---------- 数据命令：SET/GET/DEL/MOD/EXIST(S)，带 R/H/S 前缀选择引擎 ----------
     if ((e = match_engine_cmd(cmd, "SET")) >= 0) {
         if (argc != 3) return wrong_args(o, cmd);
+        if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
         // 与 Redis 一致：key 已存在则覆盖（四个引擎的 set 在 key 已存在时都返回 1）
         int ret = eng->set(argv[1], argv[2]);
         if (ret == 1) ret = eng->mod(argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
-        if (need_journal()) journal_cmd(cmd, argv[1], argv[2]);
+        propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
     if ((e = match_engine_cmd(cmd, "GET")) >= 0) {
@@ -346,19 +380,21 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     }
     if ((e = match_engine_cmd(cmd, "DEL")) >= 0) {
         if (argc != 2) return wrong_args(o, cmd);
+        if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
         // 先判断是否存在（各引擎 del 的返回值约定不统一，不直接依赖）
         if (!eng->get(argv[1])) return out_int(o, 0);
         eng->del(argv[1]);
-        if (need_journal()) journal_cmd(cmd, argv[1], NULL);
+        propagate(cmd, argv[1], NULL);
         return out_int(o, 1);
     }
     if ((e = match_engine_cmd(cmd, "MOD")) >= 0) {
         if (argc != 3) return wrong_args(o, cmd);
+        if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
         if (!eng->get(argv[1])) return out_error(o, "ERR no such key");
         if (eng->mod(argv[1], argv[2]) < 0) return out_error(o, "ERR mod failed");
-        if (need_journal()) journal_cmd(cmd, argv[1], argv[2]);
+        propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
     if ((e = match_engine_cmd(cmd, "EXIST")) >= 0 || (e = match_engine_cmd(cmd, "EXISTS")) >= 0) {
@@ -369,7 +405,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     // ---------- 管理命令 ----------
     // INFO：运行状态，主要用来观察 journal 的批量写入效果
     if (strcasecmp(cmd, "INFO") == 0) {
-        char info[1024];
+        char info[4096];
         int n = snprintf(info, sizeof(info),
             "# Server\r\n"
             "role:%s\r\n"
@@ -394,7 +430,26 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
                 st.commands, st.writes, st.fsyncs, st.bytes_written,
                 st.pending_bytes, st.unsynced_bytes);
         }
+        n += repl_info(info + n, sizeof(info) - n);
         return out_bulk(o, info, n);
+    }
+    if (strcasecmp(cmd, "DBSIZE") == 0) {
+        long long cnt = 0;
+        kvs_foreach(count_visit, &cnt);
+        return out_int(o, cnt);
+    }
+    // DEBUG DIGEST：整个数据集的摘要（主从一致性校验用）
+    if (strcasecmp(cmd, "DEBUG") == 0 && argc == 2 && strcasecmp(argv[1], "DIGEST") == 0) {
+        uint64_t d = 0;
+        kvs_foreach(digest_visit, &d);
+        char hex[17];
+        snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)d);
+        return out_bulk(o, hex, 16);
+    }
+    // SYNCDONE：主机在全量快照末尾发送的标记
+    if (strcasecmp(cmd, "SYNCDONE") == 0) {
+        if (tl_repl_apply) repl_slave_sync_done();
+        return out_status(o, "OK");
     }
     if (strcasecmp(cmd, "SAVE") == 0) {
         if (argc != 1) return wrong_args(o, cmd);
@@ -551,7 +606,12 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
             return -1;
         }
         pos += n;
-        if (argc > 0) kvs_execute(argc, argv, argl, o);
+        if (argc > 0) {
+            // 每条命令在数据锁内执行：从机的复制线程、主机的全量同步都会访问同一份数据
+            pthread_mutex_lock(&g_data_lock);
+            kvs_execute(argc, argv, argl, o);
+            pthread_mutex_unlock(&g_data_lock);
+        }
     }
     return pos;
 }
@@ -607,9 +667,19 @@ static void handle_exit_signal(int signum) {
     g_shutdown_signal = signum;
 }
 
+// 清空所有数据（从机全量同步前调用，调用方需持有 g_data_lock）
+void kvs_flush_all(void) {
+    dest_kvengine();
+    init_kvengine();
+}
+
 static void kvs_shutdown(int signum) {
     LOG_INFO("received signal %d, shutting down", signum);
-    if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
+    pthread_mutex_lock(&g_data_lock);          // 等复制线程手上的全量同步做完
+    if (g_config.role == KVS_ROLE_SLAVE) {
+        // 从机的数据来自主机，重启后会重新全量同步，不需要持久化；
+        // 同一台机器上测试时也避免覆盖主机的快照文件
+    } else if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
         per_save_snapshot();   // 快照模式：退出前自动保存一次（也可以随时发 SAVE 命令手动保存）
     } else {
         journal_close();       // journal 模式：把缓冲区剩余数据写完并 fsync
@@ -622,8 +692,11 @@ static void kvs_shutdown(int signum) {
 // 网络层（reactor / io_uring / 协程）每轮等待事件之前调用，返回等待超时毫秒数（-1 表示无限等待）
 int kvs_before_sleep(void) {
     if (g_shutdown_signal) kvs_shutdown(g_shutdown_signal);
-    if (g_config.persistence == KVS_PERSIST_JOURNAL) return journal_before_sleep();
-    return -1;
+    int timeout = -1;
+    // 先落盘 journal，再把命令发给从机（与 Redis 相同的顺序）
+    if (g_config.role == KVS_ROLE_MASTER && g_config.persistence == KVS_PERSIST_JOURNAL) timeout = journal_before_sleep();
+    if (g_config.role == KVS_ROLE_MASTER) repl_before_sleep();
+    return timeout;
 }
 
 
@@ -656,20 +729,22 @@ int main(int argc, char *argv[]){
     LOG_INFO("kvstore starting, pid %d", getpid());
     config_log();
 
-    if (g_config.role == KVS_ROLE_SLAVE) {
-        LOG_ERROR("role slave 还未实现（第 5 步主从复制时实现），请先使用 role master");
-        return -1;
-    }
-
     init_kvengine();
-    master_init(g_config.repl_port);
 
-    if (g_config.persistence == KVS_PERSIST_SNAPSHOT) per_load_snapshot();
-    else                                              journal_replay();
+    if (g_config.role == KVS_ROLE_SLAVE) {
+        // 从机：不加载本地持久化文件，数据全部来自主机的全量同步 + 增量命令
+        LOG_INFO("role slave: persistence disabled, data comes from master %s:%d",
+                 g_config.master_ip, g_config.master_port);
+        if (repl_slave_start(g_config.master_ip, g_config.master_port) != 0) return -1;
+    } else {
+        if (g_config.persistence == KVS_PERSIST_SNAPSHOT) per_load_snapshot();
+        else                                              journal_replay();
 
-    if (g_config.persistence == KVS_PERSIST_JOURNAL &&
-        journal_open(g_config.journal_file, g_config.journal_fsync) != 0) {
-        return -1;
+        if (g_config.persistence == KVS_PERSIST_JOURNAL &&
+            journal_open(g_config.journal_file, g_config.journal_fsync) != 0) {
+            return -1;
+        }
+        repl_master_start(g_config.bind, g_config.repl_port);
     }
 
     // 不设置 SA_RESTART：收到信号时 epoll_wait 立即返回 EINTR，事件循环马上处理退出

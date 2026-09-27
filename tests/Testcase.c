@@ -1,6 +1,6 @@
 /*
  * kvstore 测试用例（RESP 协议版）
- * 编译：gcc -O2 -o Testcase slavekvstore/Testcase.c
+ * 编译：gcc -O2 -o Testcase tests/Testcase.c
  * 运行：./Testcase <ip> <port> <mode>
  *   mode 0：四个引擎各 10w 次 SET，测 QPS
  *   mode 1：功能测试（四个引擎 SET/GET/MOD/EXIST/DEL + pipeline 多条命令一次发送）
@@ -217,7 +217,7 @@ static void function_testcase(int fd) {
 
 static void article_testcase(int fd) {
     FILE *fp = fopen("article.txt", "rb");
-    if (!fp) fp = fopen("slavekvstore/article.txt", "rb");
+    if (!fp) fp = fopen("tests/article.txt", "rb");
     if (!fp) { perror("fopen article.txt"); exit(1); }
     fseek(fp, 0, SEEK_END);
     long len = ftell(fp);
