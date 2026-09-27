@@ -5,6 +5,8 @@
 #include <string.h>
 #include <unistd.h>
 #include "server.h"
+#include "log.h"
+#include <arpa/inet.h>
 #define EVENT_ACCEPT   	0
 #define EVENT_READ		1
 #define EVENT_WRITE		2
@@ -24,7 +26,7 @@ struct uring_conn {
 static struct uring_conn uconns[URING_MAX_CONN];
 
 
-int U_init_server(unsigned short port) {
+int U_init_server(const char *ip, unsigned short port) {
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 	int opt = 1;
@@ -33,15 +35,16 @@ int U_init_server(unsigned short port) {
 	struct sockaddr_in serveraddr;
 	memset(&serveraddr, 0, sizeof(struct sockaddr_in));
 	serveraddr.sin_family = AF_INET;
-	serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
+	inet_pton(AF_INET, ip, &serveraddr.sin_addr);
 	serveraddr.sin_port = htons(port);
 
 	if (-1 == bind(sockfd, (struct sockaddr*)&serveraddr, sizeof(struct sockaddr))) {
-		perror("bind");
-		return -1;
+		LOG_ERROR("bind %s:%d failed", ip, port);
+		exit(1);
 	}
 
 	listen(sockfd, 1024);
+	LOG_INFO("io_uring server listening on %s:%d", ip, port);
 
 	return sockfd;
 }
@@ -92,10 +95,10 @@ static void uconn_close(int fd) {
 }
 
 
-int uring_main(unsigned short port,msg_handler handler) {
+int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 	kvs_handler=handler;
 
-	int sockfd = U_init_server(port);
+	int sockfd = U_init_server(ip, port);
 
 	struct io_uring_params params;
 	memset(&params, 0, sizeof(params));

@@ -5,6 +5,7 @@
 
 
 #include "server.h"
+#include "log.h"
 
 // 每个连接一个协程：收数据 -> 解析执行（支持半包/pipeline）-> 把回复全部发完
 void server_reader(void *arg) {
@@ -56,9 +57,12 @@ out:
 
 
 
-void server(void *arg) {
+static const char *g_hook_ip = "0.0.0.0";
+static unsigned short g_hook_port = 2000;
 
-	unsigned short port = *(unsigned short *)arg;
+void server(void *arg) {
+	(void)arg;
+	unsigned short port = g_hook_port;
 
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return ;
@@ -70,11 +74,14 @@ void server(void *arg) {
 	memset(&local, 0, sizeof(local));
 	local.sin_family = AF_INET;
 	local.sin_port = htons(port);
-	local.sin_addr.s_addr = INADDR_ANY;
-	bind(fd, (struct sockaddr*)&local, sizeof(struct sockaddr_in));
+	inet_pton(AF_INET, g_hook_ip, &local.sin_addr);
+	if (bind(fd, (struct sockaddr*)&local, sizeof(struct sockaddr_in)) < 0) {
+		LOG_ERROR("bind %s:%d failed", g_hook_ip, port);
+		return;
+	}
 
 	listen(fd, 1024);
-	printf("listen port : %d\n", port);
+	LOG_INFO("hook(coroutine) server listening on %s:%d", g_hook_ip, port);
 
 
 	while (1) {
@@ -94,12 +101,14 @@ void server(void *arg) {
 
 
 
-int hook_main(unsigned short port,msg_handler handler) {
+int hook_main(const char *ip, unsigned short port, msg_handler handler) {
 
 	kvs_handler=handler;
+	g_hook_ip = ip;
+	g_hook_port = port;
 
 	nty_coroutine *co = NULL;
-	nty_coroutine_create(&co, server, &port);
+	nty_coroutine_create(&co, server, NULL);
 
 	nty_schedule_run();
 	return 0;

@@ -65,6 +65,8 @@ int kvs_hash_create(kvs_hash_t *hash) {
 
 	hash->nodes = (hashnode_t**)kvs_malloc(sizeof(hashnode_t*) * MAX_TABLE_SIZE);
 	if (!hash->nodes) return -1;
+	// 必须清零：malloc 不保证内容为 0，槽位里的随机值会被当成链表指针访问导致崩溃
+	memset(hash->nodes, 0, sizeof(hashnode_t*) * MAX_TABLE_SIZE);
 
 	hash->max_slots = MAX_TABLE_SIZE;
 	hash->count = 0; 

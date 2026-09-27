@@ -13,6 +13,8 @@
 
 
 #include "server.h"
+#include "log.h"
+#include <arpa/inet.h>
 
 
 #define CONNECTION_SIZE			4096   // 支持的最大 fd 值（redis-benchmark -c 并发连接数不要超过它）
@@ -82,6 +84,7 @@ int conn_buffer_resize_read(struct conn *c, int needed) {
 }
 
 static void conn_close(int fd) {
+    LOG_DEBUG("client disconnected: fd=%d", fd);
     epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
     close(fd);
     conn_buffer_free(&conn_list[fd]);
@@ -114,11 +117,11 @@ int accept_cb(int fd) {
 
 	int clientfd = accept(fd, (struct sockaddr*)&clientaddr, &len);
 	if (clientfd < 0) {
-		printf("accept errno: %d --> %s\n", errno, strerror(errno));
+		LOG_WARN("accept failed: %s", strerror(errno));
 		return -1;
 	}
 	if (clientfd >= CONNECTION_SIZE) {
-		printf("too many connections, fd %d >= %d\n", clientfd, CONNECTION_SIZE);
+		LOG_WARN("too many connections, fd %d >= %d, reject", clientfd, CONNECTION_SIZE);
 		close(clientfd);
 		return -1;
 	}
@@ -126,13 +129,8 @@ int accept_cb(int fd) {
 	set_nonblock(clientfd);
 	event_register(clientfd, EPOLLIN);
 
-	if ((clientfd % 1000) == 0) {
-		struct timeval current;
-		gettimeofday(&current, NULL);
-		int time_used = TIME_SUB_MS(current, begin);
-		memcpy(&begin, &current, sizeof(struct timeval));
-		printf("accept finshed: %d, time_used: %d\n", clientfd, time_used);
-	}
+	LOG_DEBUG("client connected: %s:%d fd=%d",
+	          inet_ntoa(clientaddr.sin_addr), ntohs(clientaddr.sin_port), clientfd);
 
 	return 0;
 }
@@ -205,7 +203,7 @@ int send_cb(int fd) {
 }
 
 
-int R_init_server(unsigned short port) {
+int R_init_server(const char *ip, unsigned short port) {
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -215,27 +213,30 @@ int R_init_server(unsigned short port) {
 	struct sockaddr_in servaddr;
 	memset(&servaddr, 0, sizeof(servaddr));
 	servaddr.sin_family = AF_INET;
-	servaddr.sin_addr.s_addr = htonl(INADDR_ANY); // 0.0.0.0
+	if (inet_pton(AF_INET, ip, &servaddr.sin_addr) != 1) {
+		LOG_ERROR("invalid bind address: %s", ip);
+		exit(1);
+	}
 	servaddr.sin_port = htons(port);
 
 	if (-1 == bind(sockfd, (struct sockaddr*)&servaddr, sizeof(struct sockaddr))) {
-		printf("bind failed: %s\n", strerror(errno));
+		LOG_ERROR("bind %s:%d failed: %s", ip, port, strerror(errno));
 		exit(1);
 	}
 
 	listen(sockfd, 1024);   // redis-benchmark 会瞬间建立几十个连接，backlog 不能太小
-	printf("listen finshed: %d, port: %d\n", sockfd, port);
+	LOG_INFO("reactor listening on %s:%d", ip, port);
 
 	return sockfd;
 }
 
-int reactor_main(unsigned short port, msg_handler handler) {
+int reactor_main(const char *ip, unsigned short port, msg_handler handler) {
     kvs_handler = handler;
 
 	epfd = epoll_create(1);
 
 	for (int i = 0; i < MAX_PORTS; i++) {
-		int sockfd = R_init_server(port + i);
+		int sockfd = R_init_server(ip, port + i);
 		conn_list[sockfd].fd = sockfd;
 		conn_list[sockfd].r_action.recv_callback = accept_cb;
 		set_event(sockfd, EPOLLIN, 1);

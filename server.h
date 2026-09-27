@@ -59,9 +59,10 @@ int ws_response(struct conn *c);
 static msg_handler kvs_handler;
 
 #endif
-int reactor_main(unsigned short port,msg_handler hanlder);
-int hook_main(unsigned short port,msg_handler handler);
-int uring_main(unsigned short port,msg_handler handler);
+// ip：监听地址（如 "0.0.0.0"），port：监听端口
+int reactor_main(const char *ip, unsigned short port, msg_handler handler);
+int hook_main(const char *ip, unsigned short port, msg_handler handler);
+int uring_main(const char *ip, unsigned short port, msg_handler handler);
 
 #endif
 

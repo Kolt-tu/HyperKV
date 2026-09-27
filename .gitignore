@@ -16,3 +16,4 @@ snapshot.txt
 slavekvstore/journal_slave.txt
 slavekvstore/snapshot_slave.txt
 hiredis_test
+*.log

@@ -338,6 +338,8 @@ int kvs_rbtree_create(kvs_rbtree_t *elm){
     
 	if (elm == NULL) return -1;
 	elm->nil = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
+	if (elm->nil == NULL) return -1;
+	memset(elm->nil, 0, sizeof(rbtree_node));   // malloc 不保证清零
 	elm->nil->color = BLACK;
 	elm->root = elm->nil;
 

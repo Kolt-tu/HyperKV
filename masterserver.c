@@ -1,4 +1,6 @@
 #include "masterserver.h"
+#include "config.h"
+#include "log.h"
 
 // 处理从机的初始同步请求（发送日志）
 static void *handle_slave_sync(void *arg) {
@@ -9,16 +11,16 @@ static void *handle_slave_sync(void *arg) {
     char buf[1024] = {0};
     ssize_t n = recv(slave_fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0 || strncmp(buf, "SYNC\r\n", 6) != 0) {
-        printf("Invalid sync request from slave (received: %s)\n", buf);
+        LOG_WARN("invalid sync request from slave (received: %.32s)", buf);
         close(slave_fd);
         return NULL;
     }
-    printf("Received SYNC request from slave, sending journal...\n");
+    LOG_INFO("received SYNC from slave, sending %s ...", g_config.journal_file);
 
     // 发送日志文件给从机
-    FILE *fp = fopen("journal.txt", "r");
+    FILE *fp = fopen(g_config.journal_file, "r");
     if (!fp) {
-        perror("open journal.txt for sync");
+        LOG_ERROR("open %s for sync failed", g_config.journal_file);
         // 向从机发送错误标识
         send(slave_fd, "ERROR: journal not found\r\n", 26, 0);
         close(slave_fd);
@@ -29,12 +31,12 @@ static void *handle_slave_sync(void *arg) {
     while ((read_len = fread(buf, 1, sizeof(buf), fp)) > 0) {
     ssize_t sent = send(slave_fd, buf, read_len, 0);
     if (sent <= 0) {
-        perror("send journal failed");
+        LOG_ERROR("send journal to slave failed");
         break;
     }
     }
     fclose(fp);
-    printf("journal sent to slave successfully\n");
+    LOG_INFO("journal sent to slave");
 
 
     pthread_mutex_lock(&slave_mutex);
@@ -45,9 +47,9 @@ static void *handle_slave_sync(void *arg) {
         }
         slaves[i].sockfd = slave_fd;
         slave_count++;
-        printf("Slave added to sync list (total slaves: %d)\n", slave_count);
+        LOG_INFO("slave added (total slaves: %d)", slave_count);
     } else {
-        printf("Max slaves reached, close slave connection after sync\n");
+        LOG_WARN("max slaves (%d) reached, close slave connection", MAX_SLAVES);
         close(slave_fd);
     }
     pthread_mutex_unlock(&slave_mutex);
@@ -62,7 +64,7 @@ static void *slave_listener_thread(void *arg) {
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
-        perror("slave listener socket create failed");
+        LOG_ERROR("slave listener socket create failed");
         return NULL;
     }
 
@@ -77,17 +79,17 @@ static void *slave_listener_thread(void *arg) {
     addr.sin_port = htons(port);
 
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("slave listener bind failed");
+        LOG_ERROR("slave listener bind port %d failed", port);
         close(server_fd);
         return NULL;
     }
 
     if (listen(server_fd, 5) < 0) {
-        perror("slave listener listen failed");
+        LOG_ERROR("slave listener listen failed");
         close(server_fd);
         return NULL;
     }
-    printf("Master listening for slaves on port %d\n", port);
+    LOG_INFO("master listening for slaves on port %d", port);
 
     // 循环接受从机连接
     while (1) {
@@ -95,17 +97,17 @@ static void *slave_listener_thread(void *arg) {
         socklen_t len = sizeof(slave_addr);
         int slave_fd = accept(server_fd, (struct sockaddr *)&slave_addr, &len);
         if (slave_fd < 0) {
-            perror("accept slave failed");
+            LOG_WARN("accept slave failed");
             continue;
         }
-        printf("New slave connected: %s:%d\n", inet_ntoa(slave_addr.sin_addr), ntohs(slave_addr.sin_port));
+        LOG_INFO("new slave connected: %s:%d", inet_ntoa(slave_addr.sin_addr), ntohs(slave_addr.sin_port));
  
         // 关键：创建线程处理从机的同步请求
         pthread_t sync_thread;
         int *fd_ptr = malloc(sizeof(int));
         *fd_ptr = slave_fd;
         if (pthread_create(&sync_thread, NULL, handle_slave_sync, fd_ptr) != 0) {
-            perror("create slave sync thread failed");
+            LOG_ERROR("create slave sync thread failed");
             free(fd_ptr);
             close(slave_fd);
             continue;
@@ -127,12 +129,13 @@ static void *slave_listener_thread(void *arg) {
         // 发送完整的 RESP 格式命令
         ssize_t sent = send(sockfd, resp_cmd, resp_len, 0);
         if (sent <= 0) {
-            printf("Slave %d disconnected, removing...\n", i);
+            LOG_INFO("slave %d disconnected, removed", i);
             close(sockfd);
             slaves[i].sockfd = 0;
             slave_count--;
         } else {
-            printf("Broadcast RESP command to slave %d (len: %zd)\n", i, sent);
+            // 原来这里每条写命令都 printf 一次，严重拖慢 QPS；改为 DEBUG 级别，默认不输出
+            LOG_DEBUG("broadcast to slave %d, %zd bytes", i, sent);
         }
     }
     pthread_mutex_unlock(&slave_mutex);
@@ -144,7 +147,7 @@ void master_init(int slave_port) {
     int *port_ptr = malloc(sizeof(int));
     *port_ptr = slave_port;
     if (pthread_create(&tid, NULL, slave_listener_thread, port_ptr) != 0) {
-        perror("create slave listener thread failed");
+        LOG_ERROR("create slave listener thread failed");
         free(port_ptr);
         exit(1);
     }

@@ -7,7 +7,9 @@ int kvs_array_create(kvs_array_t *elm){
         printf("table has alloc\n");
         return -1;
     }
-    elm->table=kvs_malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));//分配了1024个大小
+    elm->table=kvs_malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
+    if (!elm->table) return -1;
+    memset(elm->table, 0, KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));   // malloc 不保证清零
     // elm->table = pool_alloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
     // elm->table = malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
     elm->idx=0;

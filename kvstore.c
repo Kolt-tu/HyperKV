@@ -1,5 +1,7 @@
 #include "kvstore.h"
 #include <strings.h>   // strcasecmp
+#include <errno.h>
+#include <sys/time.h>
 
 #if ENABLE_ARRAY
  kvs_array_t global_array = {0};
@@ -14,7 +16,6 @@ kvs_hash_t global_hash = {0};
 kvs_skiptable_t global_skiptable = {0};
 #endif
 
-int g_res_mode = -1;  // 0->snapshot  1->journal
 bool flag_load = false;  // 正在从 snapshot/journal 恢复数据：不再写日志、不产生回复
 
 void *kvs_malloc(size_t size){
@@ -182,10 +183,11 @@ static int resp_encode_cmd(char **buf, int *cap, const char *op, const char *key
 
 // 全量持久化：先写临时文件再 rename，保证中途崩溃不会破坏旧快照
 int per_save_snapshot(void){
-    const char *tmp_path = "snapshot.txt.tmp";
+    char tmp_path[300];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_config.snapshot_file);
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
-        perror("open snapshot.txt.tmp");
+        LOG_ERROR("open %s failed: %s", tmp_path, strerror(errno));
         return -1;
     }
 
@@ -223,17 +225,21 @@ int per_save_snapshot(void){
     fflush(fp);            // 用户态缓冲区 -> 内核
     fsync(fileno(fp));     // 内核 -> 磁盘
     fclose(fp);
-    if (rename(tmp_path, "snapshot.txt") != 0) {
-        perror("rename snapshot");
+    if (rename(tmp_path, g_config.snapshot_file) != 0) {
+        LOG_ERROR("rename %s -> %s failed: %s", tmp_path, g_config.snapshot_file, strerror(errno));
         return -1;
     }
+    LOG_INFO("snapshot saved to %s", g_config.snapshot_file);
     return 0;
 }
 
 // 读整个文件，交给 kvs_protocol 重新执行一遍（不产生回复、不写日志）
 static int per_load_file(const char *path) {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;   // 文件不存在 = 没有历史数据，正常启动
+    if (!fp) {           // 文件不存在 = 没有历史数据，正常启动
+        LOG_INFO("%s not found, start with empty data", path);
+        return 0;
+    }
 
     fseek(fp, 0, SEEK_END);
     long length = ftell(fp);
@@ -241,32 +247,37 @@ static int per_load_file(const char *path) {
     if (length <= 0) { fclose(fp); return 0; }
 
     char *data = (char *)malloc(length + 1);
-    if (!data) { fclose(fp); perror("malloc"); return -1; }
+    if (!data) { fclose(fp); LOG_ERROR("malloc %ld bytes failed", length + 1); return -1; }
     length = fread(data, 1, length, fp);
     data[length] = '\0';
     fclose(fp);
 
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
     flag_load = true;
     int consumed = kvs_protocol(data, (int)length, NULL, NULL, NULL);
     flag_load = false;
+    gettimeofday(&t1, NULL);
 
     if (consumed < 0) {
-        fprintf(stderr, "%s: 文件格式错误，只恢复了出错位置之前的数据\n", path);
+        LOG_ERROR("%s: 文件格式错误，只恢复了出错位置之前的数据", path);
     } else if (consumed < length) {
-        fprintf(stderr, "%s: 末尾 %ld 字节不是完整命令，已忽略\n", path, length - consumed);
+        LOG_WARN("%s: 末尾 %ld 字节不是完整命令，已忽略", path, length - consumed);
     }
+    LOG_INFO("loaded %s: %ld bytes in %ld ms", path, length,
+             (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
     free(data);
     return 0;
 }
 
-int per_load_snapshot(void) { return per_load_file("snapshot.txt"); }
-int journal_replay(void)    { return per_load_file("journal.txt"); }
+int per_load_snapshot(void) { return per_load_file(g_config.snapshot_file); }
+int journal_replay(void)    { return per_load_file(g_config.journal_file); }
 
 static FILE *journal_fp = NULL;
 void journal_init(){
-    journal_fp = fopen("journal.txt", "ab");   // 追加写
+    journal_fp = fopen(g_config.journal_file, "ab");   // 追加写
     if (!journal_fp) {
-        perror("journal.txt");
+        LOG_ERROR("open %s failed: %s", g_config.journal_file, strerror(errno));
         exit(1);
     }
 }
@@ -292,7 +303,7 @@ void journal_append(const char *op, const char *key, const char *value) {
 
 // 只有写命令、且不是在加载数据时，才需要记录 journal
 static inline bool need_journal(void) {
-    return g_res_mode == 1 && !flag_load;
+    return g_config.persistence == KVS_PERSIST_JOURNAL && !flag_load;
 }
 
 // 写 journal / 广播从机时统一用大写命令名（redis-cli 里可能敲的是小写 set）
@@ -388,14 +399,16 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     if (strcasecmp(cmd, "COMMAND") == 0) {
         return out_raw(o, "*0\r\n", 4);
     }
-    // redis-benchmark 启动时会发 CONFIG GET save / CONFIG GET appendonly
+    // CONFIG GET <配置项>：查询当前生效的配置（redis-benchmark 启动时也会发 CONFIG GET save / appendonly）
     if (strcasecmp(cmd, "CONFIG") == 0) {
         if (argc == 3 && strcasecmp(argv[1], "GET") == 0) {
+            char val[300];
+            if (config_get(argv[2], val, sizeof(val)) < 0) return out_raw(o, "*0\r\n", 4);  // 不存在的配置项：空数组
             out_raw(o, "*2\r\n", 4);
             out_bulk(o, argv[2], argl[2]);
-            return out_bulk(o, "", 0);
+            return out_bulk(o, val, (int)strlen(val));
         }
-        return out_status(o, "OK");
+        return out_error(o, "ERR only CONFIG GET is supported");
     }
     // redis-cli -n <db> 会发 SELECT，这里只有一个库，直接返回 OK
     if (strcasecmp(cmd, "SELECT") == 0) {
@@ -567,42 +580,67 @@ int dest_kvengine(void){
 }
 
 static void handle_exit(int signum) {
-    (void)signum;
-    if (g_res_mode == 0) {
+    if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
         per_save_snapshot();   // 快照模式：退出前自动保存一次（也可以随时发 SAVE 命令手动保存）
     }
+    LOG_INFO("kvstore exit (signal %d)", signum);
     dest_kvengine();
     exit(0);
 }
 
 
+static void usage(const char *prog) {
+    printf("usage:\n");
+    printf("  %s                      读取当前目录的 kvstore.conf（没有则使用默认配置）\n", prog);
+    printf("  %s <配置文件>            例如 %s kvstore.conf\n", prog, prog);
+    printf("  %s <port> <mode>        兼容旧用法，mode: 0->snapshot 1->journal\n", prog);
+}
+
 int main(int argc, char *argv[]){
-    if (argc != 3) {
-        printf("usage: %s <port> <mode>   (mode: 0->snapshot  1->journal)\n", argv[0]);
+    config_set_default();
+
+    if (argc == 1) {
+        if (access("kvstore.conf", F_OK) == 0 && config_load("kvstore.conf") != 0) return -1;
+    } else if (argc == 2) {
+        if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) { usage(argv[0]); return 0; }
+        if (config_load(argv[1]) != 0) return -1;
+    } else if (argc == 3) {
+        // 旧用法：./kvstore 2000 0
+        g_config.port = atoi(argv[1]);
+        g_config.persistence = atoi(argv[2]) ? KVS_PERSIST_JOURNAL : KVS_PERSIST_SNAPSHOT;
+        if (g_config.port <= 0 || g_config.port > 65535) { usage(argv[0]); return -1; }
+    } else {
+        usage(argv[0]);
         return -1;
     }
-    int port = atoi(argv[1]);
-    g_res_mode = atoi(argv[2]);
+
+    log_init(g_config.loglevel, g_config.logfile);
+    LOG_INFO("kvstore starting, pid %d", getpid());
+    config_log();
+
+    if (g_config.role == KVS_ROLE_SLAVE) {
+        LOG_ERROR("role slave 还未实现（第 5 步主从复制时实现），请先使用 role master");
+        return -1;
+    }
 
     init_kvengine();
-    master_init(2050);
+    master_init(g_config.repl_port);
 
-    if (g_res_mode == 0) per_load_snapshot();
-    else                 journal_replay();
+    if (g_config.persistence == KVS_PERSIST_SNAPSHOT) per_load_snapshot();
+    else                                              journal_replay();
 
     signal(SIGINT, handle_exit);    // Ctrl+C
     signal(SIGTERM, handle_exit);   // kill
     signal(SIGPIPE, SIG_IGN);       // 客户端断开后再 send 不会让进程被信号杀死
 
 #if REACTOR_MAIN
-    reactor_main(port, kvs_protocol);
+    reactor_main(g_config.bind, g_config.port, kvs_protocol);
 #endif
 #if HOOK_MAIN
-    hook_main(port, kvs_protocol);
+    hook_main(g_config.bind, g_config.port, kvs_protocol);
 #endif
 #if URING_MAIN
-    uring_main(port, kvs_protocol);
+    uring_main(g_config.bind, g_config.port, kvs_protocol);
 #endif
     return 0;
 }
-
