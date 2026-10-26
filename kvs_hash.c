@@ -11,17 +11,15 @@
 // 'C' + 'o' + 'n'
 static int _hash(char *key, int size) {
 
-	if (!key) return -1;
+	if (!key || size <= 0) return -1;
 
-	int sum = 0;
-	int i = 0;
-
-	while (key[i] != 0) {
-		sum += key[i];
-		i ++;
+	uint32_t h = 2166136261u;
+	for (const unsigned char *p = (const unsigned char *)key; *p; p++) {
+		h ^= *p;
+		h *= 16777619u;
 	}
 
-	return sum % size;
+	return (int)(h % (uint32_t)size);
 
 }
 
@@ -34,7 +32,7 @@ hashnode_t *_create_node(char *key, char *value) {
 	char *kcopy = kvs_malloc(strlen(key) + 1);
 	if (kcopy == NULL) return NULL;
 	memset(kcopy, 0, strlen(key) + 1);
-	strncpy(kcopy, key, strlen(key));
+	memcpy(kcopy, key, strlen(key));
 
 	node->key = kcopy;
 
@@ -44,7 +42,7 @@ hashnode_t *_create_node(char *key, char *value) {
 		return NULL;
 	}
 	memset(kvalue, 0, strlen(value) + 1);
-	strncpy(kvalue, value, strlen(value));
+	memcpy(kvalue, value, strlen(value));
 
 	node->value = kvalue;
 	
@@ -109,8 +107,6 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
-    char *str = kvs_hash_get(hash,key);
-     if(str != NULL) return 1;
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
 	hashnode_t *node = hash->nodes[idx];
@@ -182,7 +178,7 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 	char *kvalue = kvs_malloc(strlen(value) + 1);
 	if (kvalue == NULL) return -2;
 	memset(kvalue, 0, strlen(value) + 1);
-	strncpy(kvalue, value, strlen(value));
+	memcpy(kvalue, value, strlen(value));
 
 	node->value = kvalue;
 	
@@ -204,7 +200,10 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 	if (strcmp(head->key, key) == 0) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
-		
+#if ENABLE_KEY_POINTER
+		kvs_free(head->key);
+		kvs_free(head->value);
+#endif
 		kvs_free(head);
 		hash->count --;
 		
@@ -278,5 +277,3 @@ int main() {
 }
 
 #endif
-
-

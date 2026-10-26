@@ -398,9 +398,13 @@ char* kvs_rbtree_get(kvs_rbtree_t *elm, char *key){
 int kvs_rbtree_del(kvs_rbtree_t *elm, char *key){
 	if(elm == NULL ||key == NULL) return -1;
     rbtree_node *node = rbtree_search(elm, key);
-    if (!node) return 1;
+    if (!node || node == elm->nil) return 1;
 	rbtree_node *cur = rbtree_delete(elm, node);
-	kvs_free(cur);
+	if (cur && cur != elm->nil) {
+		kvs_free(cur->key);
+		kvs_free(cur->value);
+		kvs_free(cur);
+	}
 
 	return 0;
 }

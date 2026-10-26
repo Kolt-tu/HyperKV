@@ -53,7 +53,7 @@ static skiptable_node_t *_create_node(const char *key, const char *value, int le
 // 初始化跳表
 int kvs_skiptable_create(kvs_skiptable_t *sl) {
     if (!sl) return -1;
-    sl->max_level = 16;  // 固定最大层数
+    sl->max_level = 18;  // 固定最大层数
     sl->p = 0.5;         // 概率因子
     sl->level = 1;
     sl->count = 0;
@@ -108,10 +108,8 @@ void kvs_skiptable_destroy(kvs_skiptable_t *sl) {
 
 // 插入键值对
 int kvs_skiptable_set(kvs_skiptable_t *sl, const char *key, const char *value) {
-    if (!sl || !key || !value) return -1;
-    char *str = kvs_skiptable_get(sl,key);
-     if(str != NULL) return 1;
-    skiptable_node_t *update[sl->max_level];  // 记录各层需要更新的节点
+    if (!sl || !sl->header || !key || !value) return -1;
+    skiptable_node_t *update[32];  // 记录各层需要更新的节点
     skiptable_node_t *current = sl->header;
 
     // 从最高层开始查找
