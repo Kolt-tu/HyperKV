@@ -9,6 +9,7 @@ TARGET = libntyco.a
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
+	rm -f $@
 	$(AR) rcs $@ $^
 
 %.o: %.c
