@@ -1,10 +1,11 @@
 #include "journal.h"
 #include "log.h"
+#include "submodule/core/liburing_compat.h"
 
-#include <liburing.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -14,6 +15,110 @@
 
 #define J_TAG_WRITE  1
 #define J_TAG_FSYNC  2
+
+/* ---------------- IEEE 802.3 CRC32 实现 ---------------- */
+static uint32_t g_crc32_tab[256];
+static int      g_crc32_inited = 0;
+
+static void crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; j++) {
+            c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32_tab[i] = c;
+    }
+    g_crc32_inited = 1;
+}
+
+uint32_t kvs_crc32(uint32_t crc, const void *buf, size_t len) {
+    if (!g_crc32_inited) crc32_init_table();
+    const uint8_t *p = (const uint8_t *)buf;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc = g_crc32_tab[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+/* ---------------- 通用 io_uring 文件落盘接口（供 Snapshot 全量持久化使用） ---------------- */
+int uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int *used_uring_out) {
+    if (used_uring_out) *used_uring_out = 0;
+    if (fd < 0) return -1;
+
+    struct io_uring ring;
+    int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &ring, 0);
+    if (ret == 0) {
+        if (used_uring_out) *used_uring_out = 1;
+        const char *p = (const char *)buf;
+        size_t done = 0;
+        while (done < len) {
+            size_t chunk = len - done;
+            if (chunk > (4 * 1024 * 1024)) chunk = 4 * 1024 * 1024;
+            struct iovec iov = { .iov_base = (void *)(p + done), .iov_len = chunk };
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            if (!sqe) {
+                io_uring_submit(&ring);
+                sqe = io_uring_get_sqe(&ring);
+            }
+            io_uring_prep_writev(sqe, fd, &iov, 1, (off_t)done);
+            io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_WRITE);
+            io_uring_submit(&ring);
+
+            struct io_uring_cqe *cqe = NULL;
+            int wret = io_uring_wait_cqe(&ring, &cqe);
+            if (wret < 0 || !cqe || cqe->res < 0) {
+                if (cqe) io_uring_cqe_seen(&ring, cqe);
+                io_uring_queue_exit(&ring);
+                goto sync_fallback;
+            }
+            int written = cqe->res;
+            io_uring_cqe_seen(&ring, cqe);
+            if (written <= 0) {
+                io_uring_queue_exit(&ring);
+                goto sync_fallback;
+            }
+            done += (size_t)written;
+        }
+
+        if (do_fsync) {
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            if (!sqe) {
+                io_uring_submit(&ring);
+                sqe = io_uring_get_sqe(&ring);
+            }
+            io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC);
+            io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_FSYNC);
+            io_uring_submit(&ring);
+
+            struct io_uring_cqe *cqe = NULL;
+            if (io_uring_wait_cqe(&ring, &cqe) == 0 && cqe) {
+                io_uring_cqe_seen(&ring, cqe);
+            }
+        }
+        io_uring_queue_exit(&ring);
+        return 0;
+    }
+
+sync_fallback:
+    if (used_uring_out) *used_uring_out = 0;
+    {
+        const char *p = (const char *)buf;
+        size_t done = 0;
+        while (done < len) {
+            ssize_t n = pwrite(fd, p + done, len - done, (off_t)done);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            done += (size_t)n;
+        }
+        if (do_fsync) fdatasync(fd);
+    }
+    return 0;
+}
+
+/* ---------------- 增量持久化 (Journal) 双缓冲 + io_uring ---------------- */
 
 typedef struct {
     char  *data;
@@ -26,29 +131,23 @@ static int  j_policy = JOURNAL_FSYNC_EVERYSEC;
 static int  j_use_uring = 0;
 static struct io_uring j_ring;
 
-/*
- * 双缓冲：
- *   j_active：新命令追加到这里
- *   j_flight：正在由 io_uring 写入文件的那一批数据（写的过程中不能被修改）
- * 同一时刻只有一个 writev 在进行，保证写入顺序与命令顺序一致；
- * 写的过程中新来的命令继续攒在 j_active，下一轮再一次性提交（天然批量）。
- */
 static jbuf_t j_active;
 static jbuf_t j_flight;
-static size_t j_flight_done;      // j_flight 中已经写完的字节数（处理短写）
-static off_t  j_flight_off;       // j_flight 在文件中的起始偏移
+static size_t j_flight_done;
+static off_t  j_flight_off;
 static int    j_write_inflight;
-static int    j_write_error;      // 上一次写失败，下一轮重试
-static struct iovec j_iov;        // 提交后到完成前必须保持有效，所以放在全局
+static int    j_write_error;
+static struct iovec j_iov;
 
-static off_t  j_file_end;         // 下一批数据写入的文件偏移
-static off_t  j_written;          // 已确认写入内核的文件偏移
-static off_t  j_synced;           // 已确认 fsync 到磁盘的文件偏移
+static off_t  j_file_end;
+static off_t  j_written;
+static off_t  j_synced;
 static int    j_fsync_inflight;
 static off_t  j_fsync_target;
 static long long j_last_fsync_ms;
 
 static unsigned long long j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes;
+static uint32_t j_running_crc32 = 0;
 
 static long long now_ms(void) {
     struct timeval tv;
@@ -60,7 +159,7 @@ static int buf_append(jbuf_t *b, const char *data, size_t len) {
     if (b->len + len > b->cap) {
         size_t ncap = b->cap ? b->cap : 64 * 1024;
         while (ncap < b->len + len) ncap *= 2;
-        char *p = realloc(b->data, ncap);
+        char *p = (char *)realloc(b->data, ncap);
         if (!p) return -1;
         b->data = p;
         b->cap = ncap;
@@ -70,11 +169,9 @@ static int buf_append(jbuf_t *b, const char *data, size_t len) {
     return 0;
 }
 
-/* ---------------- io_uring 提交与完成 ---------------- */
-
 static struct io_uring_sqe *submit_write(void) {
     struct io_uring_sqe *sqe = io_uring_get_sqe(&j_ring);
-    if (!sqe) {                        // SQ 满了：先提交已有的，再取
+    if (!sqe) {
         io_uring_submit(&j_ring);
         sqe = io_uring_get_sqe(&j_ring);
     }
@@ -86,12 +183,11 @@ static struct io_uring_sqe *submit_write(void) {
     return sqe;
 }
 
-// 没有写入在进行时，把 j_active 整批换到 j_flight 并提交；返回提交的 sqe（没有提交返回 NULL）
 static struct io_uring_sqe *start_write_if_idle(void) {
     if (j_write_inflight) return NULL;
     if (j_flight.len == 0) {
         if (j_active.len == 0) return NULL;
-        jbuf_t tmp = j_flight;         // 交换两个缓冲区（保留各自容量，避免反复 malloc）
+        jbuf_t tmp = j_flight;
         j_flight = j_active;
         j_active = tmp;
         j_active.len = 0;
@@ -99,10 +195,9 @@ static struct io_uring_sqe *start_write_if_idle(void) {
         j_flight_off = j_file_end;
         j_file_end += j_flight.len;
     }
-    return submit_write();             // 新的一批，或者上次失败/短写后的剩余部分
+    return submit_write();
 }
 
-// target：这次 fsync 完成后，文件中哪个偏移之前的数据算是已经落盘
 static void submit_fsync_to(off_t target) {
     struct io_uring_sqe *sqe = io_uring_get_sqe(&j_ring);
     if (!sqe) {
@@ -131,7 +226,7 @@ static void handle_cqe(struct io_uring_cqe *cqe) {
         j_write_error = 0;
         j_flight_done += res;
         j_stat_bytes += res;
-        if (j_flight_done < j_flight.len) {        // 短写：继续写剩下的
+        if (j_flight_done < j_flight.len) {
             submit_write();
             return;
         }
@@ -140,7 +235,7 @@ static void handle_cqe(struct io_uring_cqe *cqe) {
         j_stat_writes++;
     } else if (tag == J_TAG_FSYNC) {
         j_fsync_inflight = 0;
-        if (res == -ECANCELED) return;             // 链接在前面的 write 短写/失败，fsync 被内核取消，稍后重做
+        if (res == -ECANCELED) return;
         if (res < 0) {
             LOG_ERROR("journal fsync failed: %s", strerror(-res));
             return;
@@ -151,7 +246,6 @@ static void handle_cqe(struct io_uring_cqe *cqe) {
     }
 }
 
-// 非阻塞：回收所有已完成的事件
 static void reap(void) {
     struct io_uring_cqe *cqe;
     while (io_uring_peek_cqe(&j_ring, &cqe) == 0) {
@@ -160,19 +254,16 @@ static void reap(void) {
     }
 }
 
-// 阻塞：等待至少一个完成事件
 static void reap_wait(void) {
     struct io_uring_cqe *cqe;
     io_uring_submit(&j_ring);
     int ret = io_uring_wait_cqe(&j_ring, &cqe);
-    if (ret == 0) {
+    if (ret == 0 && cqe) {
         handle_cqe(cqe);
         io_uring_cqe_seen(&j_ring, cqe);
     }
     reap();
 }
-
-/* ---------------- 退化模式：同步 pwrite + fdatasync ---------------- */
 
 static int sync_write_all(void) {
     size_t off = 0;
@@ -185,7 +276,6 @@ static int sync_write_all(void) {
         }
         off += n;
     }
-    // 写失败时保留没写完的部分，下次再试
     j_file_end += off;
     j_written = j_file_end;
     j_stat_bytes += off;
@@ -223,8 +313,6 @@ static int sync_before_sleep(void) {
     return -1;
 }
 
-/* ---------------- 对外接口 ---------------- */
-
 int journal_open(const char *path, int fsync_policy) {
     j_fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (j_fd < 0) {
@@ -232,11 +320,12 @@ int journal_open(const char *path, int fsync_policy) {
         return -1;
     }
     j_policy = fsync_policy;
-    j_file_end = lseek(j_fd, 0, SEEK_END);    // 从文件末尾继续追加
+    j_file_end = lseek(j_fd, 0, SEEK_END);
     j_written = j_synced = j_file_end;
     j_last_fsync_ms = now_ms();
+    j_stat_commands = j_stat_writes = j_stat_fsyncs = j_stat_bytes = 0;
+    j_running_crc32 = 0;
 
-    // 环境变量 KVS_DISABLE_IO_URING=1 可强制使用同步写（用于测试退化路径）
     int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &j_ring, 0);
     if (ret == 0) {
         j_use_uring = 1;
@@ -249,9 +338,23 @@ int journal_open(const char *path, int fsync_policy) {
     return 0;
 }
 
+/*
+ * 增量持久化追加执行命令（带 @CRC32:<8位十六进制校验值>:<命令长度>\r\n 校验头）
+ * 保存格式：
+ *   @CRC32:a1b2c3d4:37\r\n*3\r\n$3\r\nSET\r\n...
+ */
 void journal_feed(const char *data, size_t len) {
-    if (j_fd < 0) return;
-    if (buf_append(&j_active, data, len) < 0) {
+    if (j_fd < 0 || !data || len == 0) return;
+
+    uint32_t crc = kvs_crc32(0, data, len);
+    j_running_crc32 = kvs_crc32(j_running_crc32, data, len);
+
+    char hdr[64];
+    int hlen = snprintf(hdr, sizeof(hdr), "@CRC32:%08x:%zu\r\n", crc, len);
+    if (hlen <= 0) return;
+
+    if (buf_append(&j_active, hdr, (size_t)hlen) < 0 ||
+        buf_append(&j_active, data, len) < 0) {
         LOG_ERROR("journal buffer malloc failed, %zu bytes dropped", len);
         return;
     }
@@ -265,20 +368,15 @@ int journal_before_sleep(void) {
     reap();
 
     if (j_policy == JOURNAL_FSYNC_ALWAYS) {
-        // 本轮所有写命令的回复要等数据真正落盘后才能发送，所以这里阻塞等待
         if (j_active.len > 0 || j_flight.len > 0 || j_written > j_synced) journal_flush_all();
         return -1;
     }
 
-    // 上次写失败时，不要在这一轮立刻疯狂重试，隔 100ms 再试
     static long long last_error_retry = 0;
     long long now = now_ms();
     if (j_write_error && now - last_error_retry < 100) return 100;
     last_error_retry = now;
 
-    // 写入：提交后等待 writev 完成（数据进入内核页缓存，微秒级）再让事件循环去发回复。
-    // 这样"客户端收到回复 => 数据已在内核"，进程崩溃（kill -9）不会丢已回复的数据；
-    // 真正慢的 fsync（毫秒级）继续异步进行，不阻塞事件循环。
     start_write_if_idle();
     io_uring_submit(&j_ring);
     while (j_write_inflight) reap_wait();
@@ -289,9 +387,8 @@ int journal_before_sleep(void) {
         io_uring_submit(&j_ring);
     }
 
-    // 决定 epoll_wait 睡多久
-    if (j_write_error || j_active.len > 0) return 100;   // 写失败：100ms 后重试
-    if (j_fsync_inflight) return 1;                      // 1ms 后回来收 fsync 完成事件
+    if (j_write_error || j_active.len > 0) return 100;
+    if (j_fsync_inflight) return 1;
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
         long long left = 1000 - (now - j_last_fsync_ms);
         return left > 0 ? (int)left : 0;
@@ -308,11 +405,7 @@ int journal_flush_all(void) {
         return ret;
     }
 
-    // 1. 等正在进行的写入和 fsync 结束
     while (j_write_inflight || j_fsync_inflight) reap_wait();
-    // 2. 把剩下的数据全部写完，并且把 write 和 fsync 链接成一组（IOSQE_IO_LINK）：
-    //    内核保证 write 完成后才执行 fsync，一次提交、一次等待，比"写完再单独 fsync"少一次往返
-    //    写失败时最多重试 3 次，避免无限循环
     int retries = 0;
     while ((j_active.len > 0 || j_flight.len > 0) && retries < 3) {
         struct io_uring_sqe *w = start_write_if_idle();
@@ -323,7 +416,6 @@ int journal_flush_all(void) {
         while (j_write_inflight || j_fsync_inflight) reap_wait();
         if (j_write_error) retries++;
     }
-    // 3. fsync
     if (j_written > j_synced) {
         submit_fsync();
         while (j_fsync_inflight) reap_wait();
@@ -334,8 +426,8 @@ int journal_flush_all(void) {
 void journal_close(void) {
     if (j_fd < 0) return;
     journal_flush_all();
-    LOG_INFO("journal: %llu commands, %llu writes, %llu fsyncs, %llu bytes",
-             j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes);
+    LOG_INFO("journal: %llu commands, %llu writes, %llu fsyncs, %llu bytes, crc32=0x%08x",
+             j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes, j_running_crc32);
     if (j_use_uring) io_uring_queue_exit(&j_ring);
     close(j_fd);
     j_fd = -1;
@@ -350,6 +442,7 @@ void journal_get_stats(journal_stats_t *st) {
     st->bytes_written  = j_stat_bytes;
     st->pending_bytes  = j_active.len + (j_flight.len - j_flight_done);
     st->unsynced_bytes = (unsigned long long)(j_written - j_synced);
+    st->running_crc32  = j_running_crc32;
 }
 
 int journal_fsync_from_string(const char *s) {

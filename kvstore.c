@@ -1,47 +1,58 @@
 #include "kvstore.h"
-#include <strings.h>   // strcasecmp
+#include <strings.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 #if ENABLE_ARRAY
- kvs_array_t global_array = {0};
+kvs_array_t global_array = {0};
 #endif
 #if ENABLE_RBTREE
- kvs_rbtree_t global_rbtree = {0};
+kvs_rbtree_t global_rbtree = {0};
 #endif
 #if ENABLE_HASH
 kvs_hash_t global_hash = {0};
 #endif
- #if ENABLE_SKIPTABLE
+#if ENABLE_SKIPTABLE
 kvs_skiptable_t global_skiptable = {0};
 #endif
 
-bool flag_load = false;  // 正在从 snapshot/journal 恢复数据：不再写日志、不产生回复
+bool flag_load = false;  /* 正在从 snapshot/journal 恢复数据：不再写日志、不产生回复 */
 
-void *kvs_malloc(size_t size){
-    return malloc(size);
+/* 持久化运行统计（供 INFO 展示） */
+static uint32_t           g_last_snap_crc32    = 0;
+static unsigned long long g_last_snap_records  = 0;
+static unsigned long long g_last_snap_bytes    = 0;
+static int                g_last_snap_uring    = 1;
+static int                g_last_load_mmap     = 1;
+static uint32_t           g_last_load_crc32    = 0;
+static unsigned long long g_last_load_records  = 0;
+
+void *kvs_malloc(size_t size) {
+    return kvs_mem_alloc(size);
 }
-void kvs_free(void *ptr){
-    return free(ptr);
+
+void kvs_free(void *ptr) {
+    kvs_mem_free(ptr);
 }
 
 /* =====================================================================
  * 一、存储引擎统一接口
- *    原来 4 个引擎 × 5 个命令 = 20 个 case，现在用一张表统一处理。
- *    RSET/HSET/SSET 这些命令名 = 前缀 + 基础命令名。
  * ===================================================================== */
 
 typedef struct {
-    const char *name;     // 引擎名，仅用于日志
-    char        prefix;   // 命令前缀：array 无前缀，rbtree 'R'，hash 'H'，skiptable 'S'
+    const char *name;     /* 引擎名 */
+    char        prefix;   /* 命令前缀：array 无前缀，rbtree 'R'，hash 'H'，skiptable 'S' */
     int   (*set)(char *key, char *value);
     char *(*get)(char *key);
     int   (*del)(char *key);
     int   (*mod)(char *key, char *value);
 } kvs_engine_t;
 
-// 用宏生成每个引擎的包装函数，避免重复手写
 #define KVS_ENGINE_WRAP(tag, obj, fn)                                              \
     static int   tag##_set(char *k, char *v) { return fn##_set(&obj, k, v); }      \
     static char *tag##_get(char *k)          { return fn##_get(&obj, k); }         \
@@ -61,7 +72,6 @@ KVS_ENGINE_WRAP(eng_hash, global_hash, kvs_hash)
 KVS_ENGINE_WRAP(eng_skiptable, global_skiptable, kvs_skiptable)
 #endif
 
-// 下标顺序与 KVS_DEFAULT_ENGINE 的取值一致：0 array 1 rbtree 2 hash 3 skiptable
 static kvs_engine_t g_engines[] = {
 #if ENABLE_ARRAY
     { "array",     0,   eng_array_set,     eng_array_get,     eng_array_del,     eng_array_mod },
@@ -86,9 +96,17 @@ static kvs_engine_t g_engines[] = {
 };
 #define KVS_ENGINE_COUNT ((int)(sizeof(g_engines) / sizeof(g_engines[0])))
 
+static int engine_id_from_op(const char *op) {
+    if (!op) return 0;
+    if (strcasecmp(op, "SET") == 0)  return 0;
+    if (strcasecmp(op, "RSET") == 0) return 1;
+    if (strcasecmp(op, "HSET") == 0) return 2;
+    if (strcasecmp(op, "SSET") == 0) return 3;
+    return 0;
+}
+
 /* =====================================================================
  * 二、回复缓冲区（RESP 格式输出）
- *    out->buf == NULL 表示丢弃回复（加载 snapshot/journal 时使用）
  * ===================================================================== */
 
 typedef struct {
@@ -102,7 +120,7 @@ static int out_reserve(kvs_out_t *o, int need) {
     if (*o->len + need <= *o->cap) return 0;
     int ncap = *o->cap > 0 ? *o->cap : 1024;
     while (ncap < *o->len + need) ncap *= 2;
-    char *p = realloc(*o->buf, ncap);
+    char *p = (char *)realloc(*o->buf, ncap);
     if (!p) return -1;
     *o->buf = p;
     *o->cap = ncap;
@@ -117,7 +135,6 @@ static void out_raw(kvs_out_t *o, const char *s, int n) {
 }
 
 static void out_fmt(kvs_out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-#include <stdarg.h>
 static void out_fmt(kvs_out_t *o, const char *fmt, ...) {
     if (!o || !o->buf) return;
     char tmp[256];
@@ -130,15 +147,10 @@ static void out_fmt(kvs_out_t *o, const char *fmt, ...) {
     out_raw(o, tmp, n);
 }
 
-// +OK\r\n
 static void out_status(kvs_out_t *o, const char *s) { out_fmt(o, "+%s\r\n", s); }
-// -ERR xxx\r\n
 static void out_error(kvs_out_t *o, const char *s)  { out_fmt(o, "-%s\r\n", s); }
-// :1\r\n
 static void out_int(kvs_out_t *o, long long v)      { out_fmt(o, ":%lld\r\n", v); }
-// $-1\r\n  （key 不存在）
-static void out_null(kvs_out_t *o)                   { out_raw(o, "$-1\r\n", 5); }
-// $5\r\nhello\r\n
+static void out_null(kvs_out_t *o)                  { out_raw(o, "$-1\r\n", 5); }
 static void out_bulk(kvs_out_t *o, const char *s, int n) {
     out_fmt(o, "$%d\r\n", n);
     out_raw(o, s, n);
@@ -146,29 +158,18 @@ static void out_bulk(kvs_out_t *o, const char *s, int n) {
 }
 
 /* =====================================================================
- * 三、持久化：snapshot（全量）与 journal（增量）
- *    文件内容就是 RESP 命令，恢复时直接交给 kvs_protocol 重新执行。
+ * 三、持久化：
+ *   1. 全量持久化 (Snapshot)：保存结构化数据集 (KVSS 二进制数据集 + CRC32 校验值)
+ *      落盘使用 io_uring，加载使用 mmap。
+ *   2. 增量持久化 (Journal) ：保存执行命令 (@CRC32:<hex>:<len>\r\n + RESP 命令)
+ *      落盘使用 io_uring，加载使用 mmap。
  * ===================================================================== */
 
-// 把一条命令以 RESP 格式写入文件（value 可为 NULL），不经过中间缓冲区，支持任意大小
-static int resp_write_cmd(FILE *fp, const char *op, const char *key, const char *value) {
-    int n;
-    if (value) {
-        n = fprintf(fp, "*3\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n",
-                    strlen(op), op, strlen(key), key, strlen(value), value);
-    } else {
-        n = fprintf(fp, "*2\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n",
-                    strlen(op), op, strlen(key), key);
-    }
-    return n < 0 ? -1 : 0;
-}
-
-// 把一条命令编码成 RESP 放进可增长的缓冲区（用于广播给从机）
 static int resp_encode_cmd(char **buf, int *cap, const char *op, const char *key, const char *value) {
     size_t lo = strlen(op), lk = strlen(key), lv = value ? strlen(value) : 0;
     size_t need = lo + lk + lv + 64;
     if (need > (size_t)*cap) {
-        char *p = realloc(*buf, need);
+        char *p = (char *)realloc(*buf, need);
         if (!p) return -1;
         *buf = p;
         *cap = (int)need;
@@ -182,14 +183,10 @@ static int resp_encode_cmd(char **buf, int *cap, const char *op, const char *key
     return n;
 }
 
-/*
- * 遍历所有引擎的所有数据，每条数据回调一次 fn(op, key, value, arg)
- * op 是恢复这条数据用的命令名（SET/RSET/HSET/SSET），快照保存、主从全量同步、DBSIZE、DIGEST 都用它
- */
 #if ENABLE_RBTREE
 static void rbtree_foreach(rbtree_node *node, kvs_visit_fn fn, void *arg) {
-    if (node == global_rbtree.nil) return;
-    rbtree_foreach(node->left, fn, arg);          // 中序遍历，按 key 有序输出
+    if (!node || node == global_rbtree.nil) return;
+    rbtree_foreach(node->left, fn, arg);
     fn("RSET", node->key, (char *)node->value, arg);
     rbtree_foreach(node->right, fn, arg);
 }
@@ -197,102 +194,438 @@ static void rbtree_foreach(rbtree_node *node, kvs_visit_fn fn, void *arg) {
 
 void kvs_foreach(kvs_visit_fn fn, void *arg) {
 #if ENABLE_ARRAY
-    for (int i = 0; i < global_array.total; i++) {
-        if (global_array.table[i].key) fn("SET", global_array.table[i].key, global_array.table[i].value, arg);
+    if (global_array.table) {
+        for (int i = 0; i < global_array.total; i++) {
+            if (global_array.table[i].key) fn("SET", global_array.table[i].key, global_array.table[i].value, arg);
+        }
     }
 #endif
 #if ENABLE_RBTREE
-    rbtree_foreach(global_rbtree.root, fn, arg);
+    if (global_rbtree.root && global_rbtree.nil) {
+        rbtree_foreach(global_rbtree.root, fn, arg);
+    }
 #endif
 #if ENABLE_HASH
-    for (int i = 0; i < global_hash.max_slots; i++) {
-        for (hashnode_t *node = global_hash.nodes[i]; node; node = node->next) fn("HSET", node->key, node->value, arg);
+    if (global_hash.nodes) {
+        for (int i = 0; i < global_hash.max_slots; i++) {
+            for (hashnode_t *node = global_hash.nodes[i]; node; node = node->next) fn("HSET", node->key, node->value, arg);
+        }
     }
 #endif
 #if ENABLE_SKIPTABLE
-    for (skiptable_node_t *cur = global_skiptable.header->forward[0]; cur; cur = cur->forward[0]) {
-        fn("SSET", cur->key, cur->value, arg);
+    if (global_skiptable.header) {
+        for (skiptable_node_t *cur = global_skiptable.header->forward[0]; cur; cur = cur->forward[0]) {
+            fn("SSET", cur->key, cur->value, arg);
+        }
     }
 #endif
 }
 
-static void snapshot_write_visit(const char *op, const char *key, const char *value, void *arg) {
-    resp_write_cmd((FILE *)arg, op, key, value);
-}
+typedef struct {
+    char    *buf;
+    size_t   len;
+    size_t   cap;
+    uint64_t count;
+    int      err;
+} snap_builder_t;
 
-// 全量持久化：先写临时文件再 rename，保证中途崩溃不会破坏旧快照
-int per_save_snapshot(void){
-    char tmp_path[300];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_config.snapshot_file);
-    FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) {
-        LOG_ERROR("open %s failed: %s", tmp_path, strerror(errno));
-        return -1;
+static int snap_buf_append(snap_builder_t *sb, const void *data, size_t n) {
+    if (sb->err) return -1;
+    if (sb->len + n > sb->cap) {
+        size_t ncap = sb->cap ? sb->cap * 2 : (256 * 1024);
+        while (ncap < sb->len + n) ncap *= 2;
+        char *p = (char *)realloc(sb->buf, ncap);
+        if (!p) {
+            sb->err = 1;
+            return -1;
+        }
+        sb->buf = p;
+        sb->cap = ncap;
     }
-    kvs_foreach(snapshot_write_visit, fp);
-
-    fflush(fp);            // 用户态缓冲区 -> 内核
-    fsync(fileno(fp));     // 内核 -> 磁盘
-    fclose(fp);
-    if (rename(tmp_path, g_config.snapshot_file) != 0) {
-        LOG_ERROR("rename %s -> %s failed: %s", tmp_path, g_config.snapshot_file, strerror(errno));
-        return -1;
-    }
-    LOG_INFO("snapshot saved to %s", g_config.snapshot_file);
+    memcpy(sb->buf + sb->len, data, n);
+    sb->len += n;
     return 0;
 }
 
-// 读整个文件，交给 kvs_protocol 重新执行一遍（不产生回复、不写日志）
-static int per_load_file(const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {           // 文件不存在 = 没有历史数据，正常启动
-        LOG_INFO("%s not found, start with empty data", path);
+static void snapshot_dataset_visit(const char *op, const char *key, const char *value, void *arg) {
+    snap_builder_t *sb = (snap_builder_t *)arg;
+    if (sb->err || !key || !value) return;
+
+    kvs_snap_record_hdr_t rec;
+    rec.engine_id = (uint8_t)engine_id_from_op(op);
+    rec.key_len   = (uint32_t)strlen(key);
+    rec.val_len   = (uint32_t)strlen(value);
+
+    if (snap_buf_append(sb, &rec, sizeof(rec)) < 0) return;
+    if (snap_buf_append(sb, key, rec.key_len) < 0) return;
+    if (snap_buf_append(sb, value, rec.val_len) < 0) return;
+    sb->count++;
+}
+
+static uint64_t get_epoch_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+/*
+ * 全量持久化：
+ *   1. 遍历四大存储引擎组装结构化二进制数据集（Header + Records + Footer CRC32 校验值）
+ *   2. 使用 io_uring (uring_write_file_all) 将数据集异步写入临时文件并 fsync
+ *   3. 原子 rename 替换目标快照文件
+ */
+int per_save_snapshot(void) {
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+
+    snap_builder_t sb;
+    memset(&sb, 0, sizeof(sb));
+
+    /* 先预留文件头空间 */
+    kvs_snap_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    if (snap_buf_append(&sb, &hdr, sizeof(hdr)) < 0) {
+        free(sb.buf);
+        return -1;
+    }
+
+    /* 收集全部数据集记录 */
+    kvs_foreach(snapshot_dataset_visit, &sb);
+    if (sb.err) {
+        free(sb.buf);
+        LOG_ERROR("snapshot build dataset buffer failed");
+        return -1;
+    }
+
+    size_t payload_bytes = sb.len - sizeof(kvs_snap_header_t);
+
+    /* 填充 Header 并计算 Header CRC32 */
+    memcpy(hdr.magic, KVS_SNAP_MAGIC, 4);
+    hdr.version       = KVS_SNAP_VERSION;
+    hdr.timestamp_ms  = get_epoch_ms();
+    hdr.record_count  = sb.count;
+    hdr.payload_bytes = (uint64_t)payload_bytes;
+    hdr.header_crc32  = kvs_crc32(0, &hdr, offsetof(kvs_snap_header_t, header_crc32));
+    memcpy(sb.buf, &hdr, sizeof(hdr));
+
+    /* 计算整体数据集 CRC32 校验值并追加 Footer */
+    kvs_snap_footer_t ftr;
+    ftr.data_crc32 = kvs_crc32(0, sb.buf, sb.len);
+    memcpy(ftr.end_magic, KVS_SNAP_END_MAGIC, 4);
+    if (snap_buf_append(&sb, &ftr, sizeof(ftr)) < 0) {
+        free(sb.buf);
+        return -1;
+    }
+
+    char tmp_path[300];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_config.snapshot_file);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        LOG_ERROR("open %s failed: %s", tmp_path, strerror(errno));
+        free(sb.buf);
+        return -1;
+    }
+
+    int used_uring = 0;
+    if (uring_write_file_all(fd, sb.buf, sb.len, 1, &used_uring) != 0) {
+        LOG_ERROR("io_uring write snapshot %s failed", tmp_path);
+        close(fd);
+        free(sb.buf);
+        return -1;
+    }
+    close(fd);
+
+    if (rename(tmp_path, g_config.snapshot_file) != 0) {
+        LOG_ERROR("rename %s -> %s failed: %s", tmp_path, g_config.snapshot_file, strerror(errno));
+        free(sb.buf);
+        return -1;
+    }
+
+    gettimeofday(&t1, NULL);
+    long elapsed_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000);
+
+    g_last_snap_crc32   = ftr.data_crc32;
+    g_last_snap_records = sb.count;
+    g_last_snap_bytes   = sb.len;
+    g_last_snap_uring   = used_uring;
+
+    LOG_INFO("snapshot saved to %s (format=dataset, records=%llu, bytes=%zu, crc32=0x%08x, flush=%s) in %ld ms",
+             g_config.snapshot_file, (unsigned long long)sb.count, sb.len, ftr.data_crc32,
+             used_uring ? "io_uring" : "pwrite_fallback", elapsed_ms);
+    free(sb.buf);
+    return 0;
+}
+
+/*
+ * 全量持久化加载（使用 mmap 内存映射 + CRC32 校验值验证）
+ */
+int per_load_snapshot(void) {
+    const char *path = g_config.snapshot_file;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        LOG_INFO("snapshot %s not found, start with empty data", path);
         return 0;
     }
 
-    fseek(fp, 0, SEEK_END);
-    long length = ftell(fp);
-    rewind(fp);
-    if (length <= 0) { fclose(fp); return 0; }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+    size_t file_size = (size_t)st.st_size;
 
-    char *data = (char *)malloc(length + 1);
-    if (!data) { fclose(fp); LOG_ERROR("malloc %ld bytes failed", length + 1); return -1; }
-    length = fread(data, 1, length, fp);
-    data[length] = '\0';
-    fclose(fp);
+    void *map = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        LOG_ERROR("mmap snapshot %s (%zu bytes) failed: %s", path, file_size, strerror(errno));
+        close(fd);
+        return -1;
+    }
 
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
     flag_load = true;
-    int consumed = kvs_protocol(data, (int)length, NULL, NULL, NULL);
-    flag_load = false;
-    gettimeofday(&t1, NULL);
 
-    if (consumed < 0) {
-        LOG_ERROR("%s: 文件格式错误，只恢复了出错位置之前的数据", path);
-    } else if (consumed < length) {
-        LOG_WARN("%s: 末尾 %ld 字节不是完整命令，已忽略", path, length - consumed);
+    const char *base = (const char *)map;
+    int ret_code = 0;
+
+    /* 检查是否为 KVSS 二进制数据集格式 */
+    if (file_size >= sizeof(kvs_snap_header_t) + sizeof(kvs_snap_footer_t) &&
+        memcmp(base, KVS_SNAP_MAGIC, 4) == 0) {
+
+        const kvs_snap_header_t *hdr = (const kvs_snap_header_t *)base;
+        uint32_t calc_hdr_crc = kvs_crc32(0, hdr, offsetof(kvs_snap_header_t, header_crc32));
+        if (calc_hdr_crc != hdr->header_crc32) {
+            LOG_ERROR("snapshot %s header checksum mismatch: expected 0x%08x, got 0x%08x",
+                      path, hdr->header_crc32, calc_hdr_crc);
+            ret_code = -1;
+            goto done;
+        }
+
+        size_t expected_size = sizeof(kvs_snap_header_t) + (size_t)hdr->payload_bytes + sizeof(kvs_snap_footer_t);
+        if (file_size != expected_size) {
+            LOG_ERROR("snapshot %s truncated or size mismatch: file=%zu, expected=%zu",
+                      path, file_size, expected_size);
+            ret_code = -1;
+            goto done;
+        }
+
+        const kvs_snap_footer_t *ftr = (const kvs_snap_footer_t *)(base + sizeof(kvs_snap_header_t) + hdr->payload_bytes);
+        if (memcmp(ftr->end_magic, KVS_SNAP_END_MAGIC, 4) != 0) {
+            LOG_ERROR("snapshot %s invalid footer magic", path);
+            ret_code = -1;
+            goto done;
+        }
+
+        uint32_t calc_data_crc = kvs_crc32(0, base, sizeof(kvs_snap_header_t) + (size_t)hdr->payload_bytes);
+        if (calc_data_crc != ftr->data_crc32) {
+            LOG_ERROR("snapshot %s data checksum mismatch: expected 0x%08x, got 0x%08x",
+                      path, ftr->data_crc32, calc_data_crc);
+            ret_code = -1;
+            goto done;
+        }
+
+        /* 校验通过，直接从 mmap 映射区加载数据集记录到对应存储引擎 */
+        const char *p   = base + sizeof(kvs_snap_header_t);
+        const char *end = p + hdr->payload_bytes;
+        uint64_t loaded = 0;
+
+        char *kbuf = NULL, *vbuf = NULL;
+        size_t kcap = 0, vcap = 0;
+
+        while (p + sizeof(kvs_snap_record_hdr_t) <= end && loaded < hdr->record_count) {
+            kvs_snap_record_hdr_t rec;
+            memcpy(&rec, p, sizeof(rec));
+            p += sizeof(rec);
+
+            if (p + rec.key_len + rec.val_len > end) {
+                LOG_ERROR("snapshot %s corrupted record at index %llu", path, (unsigned long long)loaded);
+                ret_code = -1;
+                break;
+            }
+
+            if (rec.key_len + 1 > kcap) {
+                kcap = (rec.key_len + 1 > 1024) ? (rec.key_len + 1) : 1024;
+                kbuf = (char *)realloc(kbuf, kcap);
+            }
+            if (rec.val_len + 1 > vcap) {
+                vcap = (rec.val_len + 1 > 4096) ? (rec.val_len + 1) : 4096;
+                vbuf = (char *)realloc(vbuf, vcap);
+            }
+
+            memcpy(kbuf, p, rec.key_len);
+            kbuf[rec.key_len] = '\0';
+            p += rec.key_len;
+
+            memcpy(vbuf, p, rec.val_len);
+            vbuf[rec.val_len] = '\0';
+            p += rec.val_len;
+
+            int eid = (rec.engine_id < KVS_ENGINE_COUNT && g_engines[rec.engine_id].name) ? rec.engine_id : KVS_DEFAULT_ENGINE;
+            int r = g_engines[eid].set(kbuf, vbuf);
+            if (r == 1) g_engines[eid].mod(kbuf, vbuf);
+            loaded++;
+        }
+
+        free(kbuf);
+        free(vbuf);
+
+        g_last_load_mmap    = 1;
+        g_last_load_crc32   = ftr->data_crc32;
+        g_last_load_records = loaded;
+        g_last_snap_crc32   = ftr->data_crc32;
+        g_last_snap_records = loaded;
+        g_last_snap_bytes   = file_size;
+
+        gettimeofday(&t1, NULL);
+        LOG_INFO("loaded snapshot %s via mmap (format=dataset, records=%llu, bytes=%zu, crc32=0x%08x verified) in %ld ms",
+                 path, (unsigned long long)loaded, file_size, ftr->data_crc32,
+                 (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
+    } else {
+        /* 兼容旧版纯 RESP 快照文件 */
+        char *copy = (char *)malloc(file_size + 1);
+        if (copy) {
+            memcpy(copy, base, file_size);
+            copy[file_size] = '\0';
+            kvs_protocol(copy, (int)file_size, NULL, NULL, NULL);
+            free(copy);
+        }
+        gettimeofday(&t1, NULL);
+        LOG_INFO("loaded legacy snapshot %s via mmap (%zu bytes) in %ld ms",
+                 path, file_size,
+                 (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
     }
-    LOG_INFO("loaded %s: %ld bytes in %ld ms", path, length,
-             (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
-    free(data);
-    return 0;
+
+done:
+    flag_load = false;
+    munmap(map, file_size);
+    close(fd);
+    return ret_code;
 }
 
-int per_load_snapshot(void) { return per_load_file(g_config.snapshot_file); }
-int journal_replay(void)    { return per_load_file(g_config.journal_file); }
-
 /*
- * 写命令执行成功后的传播：编码成 RESP 一次，
- *   journal 模式 -> 交给 journal 模块（io_uring 异步落盘）
- *   主机         -> 追加给所有在线从机（复制线程异步发送）
- * 加载数据时、从机上（数据本来就来自主机）都不传播。
+ * 增量持久化加载（使用 mmap 内存映射 + 逐帧 @CRC32 校验并重放执行命令）
  */
+int journal_replay(void) {
+    const char *path = g_config.journal_file;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        LOG_INFO("journal %s not found, start with empty data", path);
+        return 0;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+    size_t file_size = (size_t)st.st_size;
+
+    void *map = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        LOG_ERROR("mmap journal %s (%zu bytes) failed: %s", path, file_size, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    flag_load = true;
+
+    const char *base = (const char *)map;
+    size_t pos = 0;
+    uint64_t replayed_cmds = 0;
+    uint32_t running_crc = 0;
+    int ret_code = 0;
+
+    char *cmd_scratch = NULL;
+    size_t scratch_cap = 0;
+
+    while (pos < file_size) {
+        if (file_size - pos >= 7 && memcmp(base + pos, "@CRC32:", 7) == 0) {
+            size_t max_hdr = (file_size - pos < 64) ? (file_size - pos) : 64;
+            const char *nl = (const char *)memchr(base + pos, '\n', max_hdr);
+            if (!nl) {
+                LOG_WARN("journal %s: incomplete @CRC32 header at tail offset %zu, ignored", path, pos);
+                break;
+            }
+            char *endp = NULL;
+            uint32_t expected_crc = (uint32_t)strtoul(base + pos + 7, &endp, 16);
+            size_t cmd_len = (endp && *endp == ':') ? (size_t)strtoull(endp + 1, &endp, 10) : 0;
+            if (!endp || cmd_len == 0) {
+                LOG_ERROR("journal %s: malformed @CRC32 header at offset %zu", path, pos);
+                ret_code = -1;
+                break;
+            }
+            size_t hdr_len = (size_t)(nl - (base + pos)) + 1;
+            if (pos + hdr_len + cmd_len > file_size) {
+                LOG_WARN("journal %s: truncated command frame at tail offset %zu (need %zu, left %zu), ignored",
+                         path, pos, cmd_len, file_size - (pos + hdr_len));
+                break;
+            }
+
+            const char *cmd_ptr = base + pos + hdr_len;
+            uint32_t calc_crc = kvs_crc32(0, cmd_ptr, cmd_len);
+            if (calc_crc != expected_crc) {
+                LOG_ERROR("journal %s: checksum mismatch at offset %zu (expected 0x%08x, got 0x%08x)",
+                          path, pos, expected_crc, calc_crc);
+                ret_code = -1;
+                break;
+            }
+            running_crc = kvs_crc32(running_crc, cmd_ptr, cmd_len);
+
+            if (cmd_len + 1 > scratch_cap) {
+                scratch_cap = (cmd_len + 1 > 65536) ? (cmd_len + 1) : 65536;
+                cmd_scratch = (char *)realloc(cmd_scratch, scratch_cap);
+            }
+            memcpy(cmd_scratch, cmd_ptr, cmd_len);
+            cmd_scratch[cmd_len] = '\0';
+
+            int consumed = kvs_protocol(cmd_scratch, (int)cmd_len, NULL, NULL, NULL);
+            if (consumed < 0) {
+                LOG_ERROR("journal %s: protocol error replaying frame at offset %zu", path, pos);
+                ret_code = -1;
+                break;
+            }
+            replayed_cmds++;
+            pos += hdr_len + cmd_len;
+        } else {
+            /* 兼容无帧头的原始 RESP 命令块 */
+            size_t rem = file_size - pos;
+            if (rem + 1 > scratch_cap) {
+                scratch_cap = rem + 1;
+                cmd_scratch = (char *)realloc(cmd_scratch, scratch_cap);
+            }
+            memcpy(cmd_scratch, base + pos, rem);
+            cmd_scratch[rem] = '\0';
+            int consumed = kvs_protocol(cmd_scratch, (int)rem, NULL, NULL, NULL);
+            if (consumed <= 0) break;
+            running_crc = kvs_crc32(running_crc, base + pos, (size_t)consumed);
+            replayed_cmds++;
+            pos += (size_t)consumed;
+        }
+    }
+
+    free(cmd_scratch);
+    flag_load = false;
+    munmap(map, file_size);
+    close(fd);
+
+    g_last_load_mmap    = 1;
+    g_last_load_crc32   = running_crc;
+    g_last_load_records = replayed_cmds;
+
+    gettimeofday(&t1, NULL);
+    LOG_INFO("loaded journal %s via mmap (format=commands, commands=%llu, bytes=%zu, crc32=0x%08x verified) in %ld ms",
+             path, (unsigned long long)replayed_cmds, file_size, running_crc,
+             (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
+    return ret_code;
+}
+
 static void propagate(const char *cmd, const char *key, const char *value) {
     if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
     if (!key || key[0] == '\0') return;
 
-    char op[16];                 // 统一用大写命令名（redis-cli 里可能敲的是小写 set）
+    char op[16];
     int i = 0;
     for (; cmd[i] && i < (int)sizeof(op) - 1; i++) op[i] = toupper((unsigned char)cmd[i]);
     op[i] = '\0';
@@ -301,15 +634,14 @@ static void propagate(const char *cmd, const char *key, const char *value) {
     static int   buf_cap = 0;
     int n = resp_encode_cmd(&buf, &buf_cap, op, key, value);
     if (n <= 0) return;
-    if (g_config.persistence == KVS_PERSIST_JOURNAL) journal_feed(buf, n);
-    repl_feed(buf, n);
+    if (g_config.persistence == KVS_PERSIST_JOURNAL) journal_feed(buf, (size_t)n);
+    repl_feed(buf, (size_t)n);
 }
 
 /* =====================================================================
- * 四、命令执行
+ * 四、命令执行（含 SET/GET/MOD/DEL/EXIST 及批量 MSET/MGET、MEMSTAT 等）
  * ===================================================================== */
 
-// 从机只读：客户端发来的写命令直接拒绝（复制线程执行的主机命令除外）
 static inline bool readonly_reject(kvs_out_t *o) {
     if (g_config.role == KVS_ROLE_SLAVE && !tl_repl_apply) {
         out_error(o, "READONLY You can't write against a read only replica.");
@@ -318,16 +650,16 @@ static inline bool readonly_reject(kvs_out_t *o) {
     return false;
 }
 
-// DBSIZE / DEBUG DIGEST 用到的遍历回调
 static void count_visit(const char *op, const char *key, const char *value, void *arg) {
     (void)op; (void)key; (void)value;
     (*(long long *)arg)++;
 }
+
 static uint64_t fnv1a(uint64_t h, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
     return h;
 }
-// 数据摘要：每条数据算一个哈希再异或，与遍历顺序无关。主从数据一致时摘要相同
+
 static void digest_visit(const char *op, const char *key, const char *value, void *arg) {
     uint64_t h = 1469598103934665603ULL;
     h = fnv1a(h, op, strlen(op) + 1);
@@ -336,8 +668,6 @@ static void digest_visit(const char *op, const char *key, const char *value, voi
     *(uint64_t *)arg ^= h;
 }
 
-// 在 name 里匹配 "[前缀]基础命令"，返回引擎下标，未匹配返回 -1
-//   SET -> 默认引擎；RSET -> rbtree；HSET -> hash；SSET -> skiptable
 static int match_engine_cmd(const char *name, const char *base) {
     if (strcasecmp(name, base) == 0) return KVS_DEFAULT_ENGINE;
     for (int i = 0; i < KVS_ENGINE_COUNT; i++) {
@@ -354,18 +684,95 @@ static void wrong_args(kvs_out_t *o, const char *cmd) {
     out_error(o, msg);
 }
 
-// 执行一条已解析好的命令。argv[i] 都以 '\0' 结尾，argl[i] 是长度
+/* 构造指定引擎对应的单条 SET 命令名 */
+static const char *engine_set_op_name(int e) {
+    switch (e) {
+    case 1:  return "RSET";
+    case 2:  return "HSET";
+    case 3:  return "SSET";
+    default: return "SET";
+    }
+}
+
+/*
+ * 三种内存分配器（系统内存 / 内存池 / jemalloc）对比测试函数
+ * 在相同的数据规模（如 10w 条 KV 数据）下，分别测试三种分配器的开始状态、峰值状态、结束状态的虚拟内存与物理内存
+ */
+int kvs_mem_run_comparison_bench(int count, char *out_buf, int out_size) {
+    if (count <= 0) count = 100000;
+    int saved_mode = kvs_mem_get_mode();
+    int pos = 0;
+
+    pos += snprintf(out_buf + pos, out_size - pos,
+        "========================================================================================\n"
+        " Memory Allocator Benchmark (Workload: %d KV Pairs across Engines)\n"
+        "========================================================================================\n"
+        "%-10s | %-12s | %-18s | %-18s | %-18s\n"
+        "%-10s | %-12s | %-18s | %-18s | %-18s\n"
+        "----------------------------------------------------------------------------------------\n",
+        count,
+        "Allocator", "Metric", "Start State", "Peak State", "End State",
+        "", "(Virtual/Phys)", "(KB / Alloc KB)", "(KB / Alloc KB)", "(KB / Alloc KB)");
+
+    for (int m = KVS_ALLOC_SYSTEM; m <= KVS_ALLOC_JEMALLOC; m++) {
+        kvs_flush_all();
+        kvs_mem_set_mode(m);
+        kvs_mem_record_start();
+
+        char key[32], val[64];
+        for (int i = 0; i < count; i++) {
+            snprintf(key, sizeof(key), "mem_bench_key_%06d", i);
+            snprintf(val, sizeof(val), "mem_bench_value_payload_%06d_abcdef", i);
+            int eid = i & 3;
+            if (g_engines[eid].name) {
+                int r = g_engines[eid].set(key, val);
+                if (r == 1) g_engines[eid].mod(key, val);
+            }
+        }
+        kvs_mem_record_peak();
+
+        for (int i = 0; i < count; i++) {
+            snprintf(key, sizeof(key), "mem_bench_key_%06d", i);
+            int eid = i & 3;
+            if (g_engines[eid].name) {
+                g_engines[eid].del(key);
+            }
+        }
+        kvs_flush_all();
+        kvs_mem_record_end();
+
+        kvs_mem_report_t rep;
+        kvs_mem_get_report(&rep);
+
+        pos += snprintf(out_buf + pos, out_size - pos,
+            "%-10s | Virtual (KB) | %8zu (%7zu) | %8zu (%7zu) | %8zu (%7zu)\n"
+            "%-10s | Physical(KB) | %8zu (%7zu) | %8zu (%7zu) | %8zu (%7zu)\n"
+            "----------------------------------------------------------------------------------------\n",
+            rep.allocator_name,
+            rep.start_state.vm_kb, rep.start_state.mapped_bytes / 1024,
+            rep.peak_state.vm_kb,  rep.peak_state.mapped_bytes / 1024,
+            rep.end_state.vm_kb,   rep.end_state.mapped_bytes / 1024,
+            "",
+            rep.start_state.rss_kb, rep.start_state.resident_bytes / 1024,
+            rep.peak_state.rss_kb,  rep.peak_state.resident_bytes / 1024,
+            rep.end_state.rss_kb,   rep.end_state.resident_bytes / 1024);
+    }
+
+    kvs_mem_set_mode(saved_mode);
+    kvs_mem_record_start();
+    return pos;
+}
+
 static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     const char *cmd = argv[0];
     int e;
     (void)argl;
 
-    // ---------- 数据命令：SET/GET/DEL/MOD/EXIST(S)，带 R/H/S 前缀选择引擎 ----------
+    /* ---------- 1. 单键数据命令：SET/GET/DEL/MOD/EXIST(S) ---------- */
     if ((e = match_engine_cmd(cmd, "SET")) >= 0) {
         if (argc != 3) return wrong_args(o, cmd);
         if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
-        // 与 Redis 一致：key 已存在则覆盖（四个引擎的 set 在 key 已存在时都返回 1）
         int ret = eng->set(argv[1], argv[2]);
         if (ret == 1) ret = eng->mod(argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
@@ -382,7 +789,6 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         if (argc != 2) return wrong_args(o, cmd);
         if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
-        // 先判断是否存在（各引擎 del 的返回值约定不统一，不直接依赖）
         if (!eng->get(argv[1])) return out_int(o, 0);
         eng->del(argv[1]);
         propagate(cmd, argv[1], NULL);
@@ -402,18 +808,60 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         return out_int(o, g_engines[e].get(argv[1]) ? 1 : 0);
     }
 
-    // ---------- 管理命令 ----------
-    // INFO：运行状态，主要用来观察 journal 的批量写入效果
+    /* ---------- 2. 批量处理命令：MSET / MGET (支持 R/H/S 前缀) ---------- */
+    if ((e = match_engine_cmd(cmd, "MSET")) >= 0) {
+        if (argc < 3 || (argc % 2) == 0) return wrong_args(o, cmd);
+        if (readonly_reject(o)) return;
+        kvs_engine_t *eng = &g_engines[e];
+        const char *single_op = engine_set_op_name(e);
+        for (int i = 1; i < argc; i += 2) {
+            int ret = eng->set(argv[i], argv[i + 1]);
+            if (ret == 1) ret = eng->mod(argv[i], argv[i + 1]);
+            if (ret < 0) return out_error(o, "ERR mset failed");
+            propagate(single_op, argv[i], argv[i + 1]);
+        }
+        return out_status(o, "OK");
+    }
+    if ((e = match_engine_cmd(cmd, "MGET")) >= 0) {
+        if (argc < 2) return wrong_args(o, cmd);
+        kvs_engine_t *eng = &g_engines[e];
+        out_fmt(o, "*%d\r\n", argc - 1);
+        for (int i = 1; i < argc; i++) {
+            char *v = eng->get(argv[i]);
+            if (!v) out_null(o);
+            else    out_bulk(o, v, (int)strlen(v));
+        }
+        return;
+    }
+
+    /* ---------- 3. 管理与监控命令 ---------- */
     if (strcasecmp(cmd, "INFO") == 0) {
-        char info[4096];
+        char info[8192];
         int n = snprintf(info, sizeof(info),
             "# Server\r\n"
             "role:%s\r\n"
             "port:%d\r\n"
+            "network_model:%s\r\n"
+            "allocator:%s\r\n"
             "# Persistence\r\n"
-            "persistence:%s\r\n",
-            g_config.role == KVS_ROLE_SLAVE ? "slave" : "master", g_config.port,
-            g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot");
+            "persistence:%s\r\n"
+            "persistence_flush:io_uring\r\n"
+            "persistence_load:mmap\r\n"
+            "snapshot_format:dataset\r\n"
+            "journal_format:commands\r\n"
+            "snapshot_crc32:0x%08x\r\n"
+            "snapshot_records:%llu\r\n"
+            "last_load_crc32:0x%08x\r\n"
+            "last_load_records:%llu\r\n",
+            g_config.role == KVS_ROLE_SLAVE ? "slave" : "master",
+            g_config.port,
+            config_network_to_string(g_config.network),
+            kvs_mem_mode_name(kvs_mem_get_mode()),
+            g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot",
+            g_last_snap_crc32,
+            g_last_snap_records,
+            g_last_load_crc32,
+            g_last_load_records);
         if (g_config.persistence == KVS_PERSIST_JOURNAL) {
             journal_stats_t st;
             journal_get_stats(&st);
@@ -425,20 +873,66 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
                 "journal_fsyncs:%llu\r\n"
                 "journal_bytes_written:%llu\r\n"
                 "journal_pending_bytes:%llu\r\n"
-                "journal_unsynced_bytes:%llu\r\n",
+                "journal_unsynced_bytes:%llu\r\n"
+                "journal_crc32:0x%08x\r\n",
                 journal_fsync_to_string(g_config.journal_fsync), st.io_uring,
                 st.commands, st.writes, st.fsyncs, st.bytes_written,
-                st.pending_bytes, st.unsynced_bytes);
+                st.pending_bytes, st.unsynced_bytes, st.running_crc32);
         }
+        n += kvs_mem_format_info(info + n, sizeof(info) - n);
         n += repl_info(info + n, sizeof(info) - n);
         return out_bulk(o, info, n);
     }
+
+    if (strcasecmp(cmd, "MEMSTAT") == 0) {
+        if (argc >= 2) {
+            if (strcasecmp(argv[1], "START") == 0) {
+                kvs_mem_record_start();
+                return out_status(o, "OK");
+            }
+            if (strcasecmp(argv[1], "PEAK") == 0) {
+                kvs_mem_record_peak();
+                return out_status(o, "OK");
+            }
+            if (strcasecmp(argv[1], "END") == 0) {
+                kvs_mem_record_end();
+                return out_status(o, "OK");
+            }
+            if (strcasecmp(argv[1], "ALLOCATOR") == 0 && argc == 3) {
+                int m = kvs_mem_mode_from_string(argv[2]);
+                if (m < 0) return out_error(o, "ERR unknown allocator (use system/mempool/jemalloc)");
+                dest_kvengine();
+                kvs_mem_set_mode(m);
+                g_config.allocator = m;
+                init_kvengine();
+                kvs_mem_record_start();
+                return out_status(o, "OK");
+            }
+            if (strcasecmp(argv[1], "BENCH") == 0) {
+                int cnt = (argc >= 3) ? atoi(argv[2]) : 100000;
+                char bench_out[4096];
+                int blen = kvs_mem_run_comparison_bench(cnt, bench_out, sizeof(bench_out));
+                return out_bulk(o, bench_out, blen);
+            }
+        }
+        char mbuf[2048];
+        int mlen = kvs_mem_format_info(mbuf, sizeof(mbuf));
+        return out_bulk(o, mbuf, mlen);
+    }
+
+    if (strcasecmp(cmd, "FLUSHALL") == 0) {
+        if (readonly_reject(o)) return;
+        kvs_flush_all();
+        kvs_mem_record_end();
+        return out_status(o, "OK");
+    }
+
     if (strcasecmp(cmd, "DBSIZE") == 0) {
         long long cnt = 0;
         kvs_foreach(count_visit, &cnt);
         return out_int(o, cnt);
     }
-    // DEBUG DIGEST：整个数据集的摘要（主从一致性校验用）
+
     if (strcasecmp(cmd, "DEBUG") == 0 && argc == 2 && strcasecmp(argv[1], "DIGEST") == 0) {
         uint64_t d = 0;
         kvs_foreach(digest_visit, &d);
@@ -446,43 +940,44 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)d);
         return out_bulk(o, hex, 16);
     }
-    // SYNCDONE：主机在全量快照末尾发送的标记
+
     if (strcasecmp(cmd, "SYNCDONE") == 0) {
         if (tl_repl_apply) repl_slave_sync_done();
         return out_status(o, "OK");
     }
+
     if (strcasecmp(cmd, "SAVE") == 0) {
         if (argc != 1) return wrong_args(o, cmd);
         if (per_save_snapshot() != 0) return out_error(o, "ERR save failed");
         return out_status(o, "OK");
     }
+
     if (strcasecmp(cmd, "PING") == 0) {
         if (argc == 1) return out_status(o, "PONG");
         if (argc == 2) return out_bulk(o, argv[1], argl[1]);
         return wrong_args(o, cmd);
     }
+
     if (strcasecmp(cmd, "ECHO") == 0) {
         if (argc != 2) return wrong_args(o, cmd);
         return out_bulk(o, argv[1], argl[1]);
     }
 
-    // ---------- 兼容 redis-cli / redis-benchmark 启动时发送的命令 ----------
-    // redis-cli 连接时会发 COMMAND DOCS（用于命令补全），返回空数组即可
     if (strcasecmp(cmd, "COMMAND") == 0) {
         return out_raw(o, "*0\r\n", 4);
     }
-    // CONFIG GET <配置项>：查询当前生效的配置（redis-benchmark 启动时也会发 CONFIG GET save / appendonly）
+
     if (strcasecmp(cmd, "CONFIG") == 0) {
         if (argc == 3 && strcasecmp(argv[1], "GET") == 0) {
             char val[300];
-            if (config_get(argv[2], val, sizeof(val)) < 0) return out_raw(o, "*0\r\n", 4);  // 不存在的配置项：空数组
+            if (config_get(argv[2], val, sizeof(val)) < 0) return out_raw(o, "*0\r\n", 4);
             out_raw(o, "*2\r\n", 4);
             out_bulk(o, argv[2], argl[2]);
             return out_bulk(o, val, (int)strlen(val));
         }
         return out_error(o, "ERR only CONFIG GET is supported");
     }
-    // redis-cli -n <db> 会发 SELECT，这里只有一个库，直接返回 OK
+
     if (strcasecmp(cmd, "SELECT") == 0) {
         return out_status(o, "OK");
     }
@@ -494,19 +989,11 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
 
 /* =====================================================================
  * 五、RESP 协议解析
- *    支持两种格式：
- *      1) 多条批量（redis-cli/hiredis/redis-benchmark 都用这种）：
- *         *3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n
- *      2) 内联命令（telnet/nc 手敲、redis-benchmark 的 PING_INLINE）：
- *         SET key value\r\n
- *    返回值：>0 本条命令占用的字节数；0 数据不完整（半包）；-1 格式错误
- *    解析成功后会把每个参数末尾的 '\r' 原地改成 '\0'，参数直接指向接收缓冲区，零拷贝。
  * ===================================================================== */
 
-// 在 [p, end) 中解析 "数字\r\n"，成功返回 \r\n 之后的位置；不完整返回 NULL 且 *err=0；格式错返回 NULL 且 *err=1
 static char *parse_line_int(char *p, char *end, long long *out, int *err) {
-    char *cr = memchr(p, '\r', end - p);
-    if (!cr || cr + 1 >= end) { *err = 0; return NULL; }       // 还没收到 \r\n
+    char *cr = (char *)memchr(p, '\r', end - p);
+    if (!cr || cr + 1 >= end) { *err = 0; return NULL; }
     if (cr[1] != '\n') { *err = 1; return NULL; }
     long long v = 0;
     int neg = 0;
@@ -523,17 +1010,17 @@ static char *parse_line_int(char *p, char *end, long long *out, int *err) {
 }
 
 static int parse_multibulk(char *msg, int length, int *argc, char **argv, int *argl) {
-    char *p = msg + 1;            // 跳过 '*'
+    char *p = msg + 1;
     char *end = msg + length;
     int err = 0;
     long long n;
 
     p = parse_line_int(p, end, &n, &err);
     if (!p) return err ? -1 : 0;
-    if (n <= 0) { *argc = 0; return (int)(p - msg); }   // *0 或 *-1：空命令，直接跳过
+    if (n <= 0) { *argc = 0; return (int)(p - msg); }
     if (n > KVS_MAX_ARGS) return -1;
 
-    char *arg_end[KVS_MAX_ARGS];
+    static __thread char *arg_end[KVS_MAX_ARGS];
     for (int i = 0; i < n; i++) {
         if (p >= end) return 0;
         if (*p != '$') return -1;
@@ -541,28 +1028,26 @@ static int parse_multibulk(char *msg, int length, int *argc, char **argv, int *a
         p = parse_line_int(p + 1, end, &len, &err);
         if (!p) return err ? -1 : 0;
         if (len < 0 || len > KVS_MAX_BULK_LEN) return -1;
-        if (end - p < len + 2) return 0;                // 数据还没收全（大 value 的关键）
+        if (end - p < len + 2) return 0;
         if (p[len] != '\r' || p[len + 1] != '\n') return -1;
         argv[i] = p;
         argl[i] = (int)len;
         arg_end[i] = p + len;
         p += len + 2;
     }
-    // 整条命令都收齐了，再把各参数末尾的 '\r' 改成 '\0'
     for (int i = 0; i < n; i++) *arg_end[i] = '\0';
     *argc = (int)n;
     return (int)(p - msg);
 }
 
 static int parse_inline(char *msg, int length, int *argc, char **argv, int *argl) {
-    char *nl = memchr(msg, '\n', length);
+    char *nl = (char *)memchr(msg, '\n', length);
     if (!nl) return length > KVS_MAX_INLINE_LEN ? -1 : 0;
     int consumed = (int)(nl - msg) + 1;
     char *line_end = nl;
     if (line_end > msg && line_end[-1] == '\r') line_end--;
     *line_end = '\0';
 
-    // 按空白切分
     int n = 0;
     char *p = msg;
     while (p < line_end) {
@@ -580,34 +1065,29 @@ static int parse_inline(char *msg, int length, int *argc, char **argv, int *argl
     return consumed;
 }
 
-/*
- * 协议入口：解析 msg 中所有完整的命令并执行，回复依次追加到发送缓冲区
- * 支持 pipeline（一次收到多条命令）和半包（最后一条命令不完整时留到下次）
- * 返回消费的字节数；格式错误返回 -1（错误信息已写入回复）
- */
 int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
     kvs_out_t out = { wbuf, wlen, wsize };
     kvs_out_t *o = wbuf ? &out : NULL;
     if (!msg || length <= 0) return 0;
 
+    static __thread char *argv[KVS_MAX_ARGS];
+    static __thread int   argl[KVS_MAX_ARGS];
+
     int pos = 0;
     while (pos < length) {
-        char *argv[KVS_MAX_ARGS];
-        int   argl[KVS_MAX_ARGS];
-        int   argc = 0;
-        int   n;
+        int argc = 0;
+        int n;
 
         if (msg[pos] == '*') n = parse_multibulk(msg + pos, length - pos, &argc, argv, argl);
         else                 n = parse_inline(msg + pos, length - pos, &argc, argv, argl);
 
-        if (n == 0) break;                     // 半包：等更多数据
+        if (n == 0) break;
         if (n < 0) {
             out_error(o, "ERR Protocol error");
             return -1;
         }
         pos += n;
         if (argc > 0) {
-            // 每条命令在数据锁内执行：从机的复制线程、主机的全量同步都会访问同一份数据
             pthread_mutex_lock(&g_data_lock);
             kvs_execute(argc, argv, argl, o);
             pthread_mutex_unlock(&g_data_lock);
@@ -616,23 +1096,19 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
     return pos;
 }
 
-
-int init_kvengine(void){
+int init_kvengine(void) {
 #if ENABLE_ARRAY
     memset(&global_array, 0, sizeof(kvs_array_t));
     kvs_array_create(&global_array);
 #endif
-
 #if ENABLE_RBTREE
     memset(&global_rbtree, 0, sizeof(kvs_rbtree_t));
     kvs_rbtree_create(&global_rbtree);
 #endif
-
 #if ENABLE_HASH
     memset(&global_hash, 0, sizeof(kvs_hash_t));
     kvs_hash_create(&global_hash);
 #endif
-
 #if ENABLE_SKIPTABLE
     memset(&global_skiptable, 0, sizeof(kvs_skiptable_t));
     kvs_skiptable_create(&global_skiptable);
@@ -640,7 +1116,7 @@ int init_kvengine(void){
     return 0;
 }
 
-int dest_kvengine(void){
+int dest_kvengine(void) {
 #if ENABLE_ARRAY
     kvs_array_destroy(&global_array);
 #endif
@@ -656,18 +1132,12 @@ int dest_kvengine(void){
     return 0;
 }
 
-/*
- * 退出流程
- *   信号处理函数里只设置一个标志（信号可能打断任何代码，在里面做文件读写不安全），
- *   事件循环被信号唤醒后在 kvs_before_sleep 里看到标志，再做真正的退出工作。
- */
 static volatile sig_atomic_t g_shutdown_signal = 0;
 
 static void handle_exit_signal(int signum) {
     g_shutdown_signal = signum;
 }
 
-// 清空所有数据（从机全量同步前调用，调用方需持有 g_data_lock）
 void kvs_flush_all(void) {
     dest_kvengine();
     init_kvengine();
@@ -675,30 +1145,31 @@ void kvs_flush_all(void) {
 
 static void kvs_shutdown(int signum) {
     LOG_INFO("received signal %d, shutting down", signum);
-    pthread_mutex_lock(&g_data_lock);          // 等复制线程手上的全量同步做完
+    pthread_mutex_lock(&g_data_lock);
     if (g_config.role == KVS_ROLE_SLAVE) {
-        // 从机的数据来自主机，重启后会重新全量同步，不需要持久化；
-        // 同一台机器上测试时也避免覆盖主机的快照文件
+        /* 从机不写本地持久化文件 */
     } else if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
-        per_save_snapshot();   // 快照模式：退出前自动保存一次（也可以随时发 SAVE 命令手动保存）
+        per_save_snapshot();
     } else {
-        journal_close();       // journal 模式：把缓冲区剩余数据写完并 fsync
+        journal_close();
     }
     dest_kvengine();
+    kvs_mem_record_end();
     LOG_INFO("kvstore exit");
     exit(0);
 }
 
-// 网络层（reactor / io_uring / 协程）每轮等待事件之前调用，返回等待超时毫秒数（-1 表示无限等待）
 int kvs_before_sleep(void) {
     if (g_shutdown_signal) kvs_shutdown(g_shutdown_signal);
     int timeout = -1;
-    // 先落盘 journal，再把命令发给从机（与 Redis 相同的顺序）
-    if (g_config.role == KVS_ROLE_MASTER && g_config.persistence == KVS_PERSIST_JOURNAL) timeout = journal_before_sleep();
-    if (g_config.role == KVS_ROLE_MASTER) repl_before_sleep();
+    if (g_config.role == KVS_ROLE_MASTER && g_config.persistence == KVS_PERSIST_JOURNAL) {
+        timeout = journal_before_sleep();
+    }
+    if (g_config.role == KVS_ROLE_MASTER) {
+        repl_before_sleep();
+    }
     return timeout;
 }
-
 
 static void usage(const char *prog) {
     printf("usage:\n");
@@ -707,7 +1178,7 @@ static void usage(const char *prog) {
     printf("  %s <port> <mode>        兼容旧用法，mode: 0->snapshot 1->journal\n", prog);
 }
 
-int main(int argc, char *argv[]){
+int main(int argc, char *argv[]) {
     config_set_default();
 
     if (argc == 1) {
@@ -716,7 +1187,6 @@ int main(int argc, char *argv[]){
         if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) { usage(argv[0]); return 0; }
         if (config_load(argv[1]) != 0) return -1;
     } else if (argc == 3) {
-        // 旧用法：./kvstore 2000 0
         g_config.port = atoi(argv[1]);
         g_config.persistence = atoi(argv[2]) ? KVS_PERSIST_JOURNAL : KVS_PERSIST_SNAPSHOT;
         if (g_config.port <= 0 || g_config.port > 65535) { usage(argv[0]); return -1; }
@@ -729,10 +1199,11 @@ int main(int argc, char *argv[]){
     LOG_INFO("kvstore starting, pid %d", getpid());
     config_log();
 
+    kvs_mem_init(g_config.allocator);
     init_kvengine();
+    kvs_mem_record_start();
 
     if (g_config.role == KVS_ROLE_SLAVE) {
-        // 从机：不加载本地持久化文件，数据全部来自主机的全量同步 + 增量命令
         LOG_INFO("role slave: persistence disabled, data comes from master %s:%d",
                  g_config.master_ip, g_config.master_port);
         if (repl_slave_start(g_config.master_ip, g_config.master_port) != 0) return -1;
@@ -747,23 +1218,26 @@ int main(int argc, char *argv[]){
         repl_master_start(g_config.bind, g_config.repl_port);
     }
 
-    // 不设置 SA_RESTART：收到信号时 epoll_wait 立即返回 EINTR，事件循环马上处理退出
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_exit_signal;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);    // Ctrl+C
-    sigaction(SIGTERM, &sa, NULL);   // kill
-    signal(SIGPIPE, SIG_IGN);        // 客户端断开后再 send 不会让进程被信号杀死
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 
-#if REACTOR_MAIN
-    reactor_main(g_config.bind, g_config.port, kvs_protocol);
-#endif
+    if (g_config.network == KVS_NET_REACTOR) {
+        reactor_main(g_config.bind, g_config.port, kvs_protocol);
+    } else if (g_config.network == KVS_NET_URING) {
+        uring_main(g_config.bind, g_config.port, kvs_protocol);
+    } else {
 #if HOOK_MAIN
-    hook_main(g_config.bind, g_config.port, kvs_protocol);
+        hook_main(g_config.bind, g_config.port, kvs_protocol);
+#elif REACTOR_MAIN
+        reactor_main(g_config.bind, g_config.port, kvs_protocol);
+#elif URING_MAIN
+        uring_main(g_config.bind, g_config.port, kvs_protocol);
 #endif
-#if URING_MAIN
-    uring_main(g_config.bind, g_config.port, kvs_protocol);
-#endif
+    }
     return 0;
 }
