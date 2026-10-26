@@ -7,10 +7,18 @@
 #define KVS_ROLE_MASTER  0
 #define KVS_ROLE_SLAVE   1
 
+#define KVS_NET_NTYCO    0
+#define KVS_NET_REACTOR  1
+#define KVS_NET_URING    2
+
 typedef struct {
     // 网络
     char bind[64];              // 监听地址，0.0.0.0 表示所有网卡
     int  port;                  // 客户端端口
+    int  network;               // KVS_NET_NTYCO (默认) / KVS_NET_REACTOR / KVS_NET_URING
+
+    // 内存分配器
+    int  allocator;             // KVS_ALLOC_SYSTEM / KVS_ALLOC_MEMPOOL / KVS_ALLOC_JEMALLOC
 
     // 日志
     int  loglevel;              // LOG_LEVEL_DEBUG / INFO / WARN / ERROR
@@ -31,13 +39,10 @@ typedef struct {
 
 extern kvs_config_t g_config;
 
-// 填入默认值
 void config_set_default(void);
-// 读取配置文件，出错时打印"第几行、哪里错"并返回 -1
 int  config_load(const char *path);
-// 启动时把最终生效的配置打印到日志
 void config_log(void);
-// 按名字取配置值（给 CONFIG GET 命令用），找不到返回 -1
 int  config_get(const char *name, char *out, int outlen);
+const char *config_network_to_string(int net);
 
 #endif

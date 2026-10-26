@@ -1,6 +1,7 @@
 #include "config.h"
 #include "log.h"
 #include "journal.h"
+#include "mempool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,15 +12,36 @@
 
 kvs_config_t g_config;
 
+const char *config_network_to_string(int net) {
+    switch (net) {
+    case KVS_NET_NTYCO:   return "ntyco";
+    case KVS_NET_REACTOR: return "reactor";
+    case KVS_NET_URING:   return "io_uring";
+    default:              return "ntyco";
+    }
+}
+
+static int config_network_from_string(const char *s) {
+    if (strcasecmp(s, "ntyco") == 0 || strcasecmp(s, "coroutine") == 0 || strcasecmp(s, "hook") == 0)
+        return KVS_NET_NTYCO;
+    if (strcasecmp(s, "reactor") == 0 || strcasecmp(s, "epoll") == 0)
+        return KVS_NET_REACTOR;
+    if (strcasecmp(s, "io_uring") == 0 || strcasecmp(s, "uring") == 0)
+        return KVS_NET_URING;
+    return -1;
+}
+
 void config_set_default(void) {
     memset(&g_config, 0, sizeof(g_config));
     strcpy(g_config.bind, "0.0.0.0");
     g_config.port = 2000;
+    g_config.network = KVS_NET_NTYCO;          /* 默认使用 NtyCo 协程网络层 */
+    g_config.allocator = KVS_ALLOC_JEMALLOC;   /* 默认使用 jemalloc，可切换 system / mempool / jemalloc */
     g_config.loglevel = LOG_LEVEL_INFO;
     g_config.logfile[0] = '\0';
     g_config.persistence = KVS_PERSIST_SNAPSHOT;
-    strcpy(g_config.snapshot_file, "snapshot.txt");
-    strcpy(g_config.journal_file, "journal.txt");
+    strcpy(g_config.snapshot_file, "snapshot.rdb");
+    strcpy(g_config.journal_file, "journal.aof");
     g_config.journal_fsync = JOURNAL_FSYNC_EVERYSEC;
     g_config.role = KVS_ROLE_MASTER;
     g_config.repl_port = 2050;
@@ -27,7 +49,6 @@ void config_set_default(void) {
     g_config.master_port = 2050;
 }
 
-// 去掉首尾空白
 static char *trim(char *s) {
     while (isspace((unsigned char)*s)) s++;
     char *e = s + strlen(s);
@@ -36,7 +57,6 @@ static char *trim(char *s) {
     return s;
 }
 
-// 去掉值两边的引号："" 或 "abc"
 static char *unquote(char *s) {
     size_t n = strlen(s);
     if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) {
@@ -60,7 +80,6 @@ static int copy_str(char *dst, size_t dstlen, const char *v) {
     return 0;
 }
 
-// 处理一行 "key value"，返回 NULL 表示成功，否则返回错误说明
 static const char *config_apply(const char *key, const char *val) {
     struct in_addr addr;
 
@@ -70,6 +89,18 @@ static const char *config_apply(const char *key, const char *val) {
     }
     if (strcasecmp(key, "port") == 0) {
         return parse_port(val, &g_config.port) ? "端口必须是 1~65535 的整数" : NULL;
+    }
+    if (strcasecmp(key, "network") == 0) {
+        int net = config_network_from_string(val);
+        if (net < 0) return "只能是 ntyco / reactor / io_uring";
+        g_config.network = net;
+        return NULL;
+    }
+    if (strcasecmp(key, "allocator") == 0) {
+        int m = kvs_mem_mode_from_string(val);
+        if (m < 0) return "只能是 system / mempool / jemalloc";
+        g_config.allocator = m;
+        return NULL;
     }
     if (strcasecmp(key, "loglevel") == 0) {
         int lv = log_level_from_string(val);
@@ -131,12 +162,11 @@ int config_load(const char *path) {
     int errors = 0;
     while (fgets(line, sizeof(line), fp)) {
         lineno++;
-        char *hash = strchr(line, '#');      // # 后面是注释
+        char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
         char *s = trim(line);
-        if (*s == '\0') continue;           // 空行
+        if (*s == '\0') continue;
 
-        // 第一个空白之前是 key，之后是 value
         char *key = s;
         char *val = s;
         while (*val && !isspace((unsigned char)*val)) val++;
@@ -154,10 +184,13 @@ int config_load(const char *path) {
 }
 
 void config_log(void) {
-    LOG_INFO("config: bind=%s port=%d loglevel=%s logfile=%s",
-             g_config.bind, g_config.port, log_level_to_string(g_config.loglevel),
+    LOG_INFO("config: bind=%s port=%d network=%s allocator=%s loglevel=%s logfile=%s",
+             g_config.bind, g_config.port,
+             config_network_to_string(g_config.network),
+             kvs_mem_mode_name(g_config.allocator),
+             log_level_to_string(g_config.loglevel),
              g_config.logfile[0] ? g_config.logfile : "(stdout)");
-    LOG_INFO("config: persistence=%s snapshot_file=%s journal_file=%s journal_fsync=%s",
+    LOG_INFO("config: persistence=%s snapshot_file=%s journal_file=%s journal_fsync=%s (flush=io_uring, load=mmap)",
              g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot",
              g_config.snapshot_file, g_config.journal_file, journal_fsync_to_string(g_config.journal_fsync));
     if (g_config.role == KVS_ROLE_MASTER) {
@@ -170,6 +203,8 @@ void config_log(void) {
 int config_get(const char *name, char *out, int outlen) {
     if (strcasecmp(name, "bind") == 0)          return snprintf(out, outlen, "%s", g_config.bind), 0;
     if (strcasecmp(name, "port") == 0)          return snprintf(out, outlen, "%d", g_config.port), 0;
+    if (strcasecmp(name, "network") == 0)       return snprintf(out, outlen, "%s", config_network_to_string(g_config.network)), 0;
+    if (strcasecmp(name, "allocator") == 0)     return snprintf(out, outlen, "%s", kvs_mem_mode_name(g_config.allocator)), 0;
     if (strcasecmp(name, "loglevel") == 0)      return snprintf(out, outlen, "%s", log_level_to_string(g_config.loglevel)), 0;
     if (strcasecmp(name, "logfile") == 0)       return snprintf(out, outlen, "%s", g_config.logfile), 0;
     if (strcasecmp(name, "persistence") == 0)   return snprintf(out, outlen, "%s", g_config.persistence == KVS_PERSIST_JOURNAL ? "journal" : "snapshot"), 0;
@@ -180,7 +215,6 @@ int config_get(const char *name, char *out, int outlen) {
     if (strcasecmp(name, "repl_port") == 0)     return snprintf(out, outlen, "%d", g_config.repl_port), 0;
     if (strcasecmp(name, "master_ip") == 0)     return snprintf(out, outlen, "%s", g_config.master_ip), 0;
     if (strcasecmp(name, "master_port") == 0)   return snprintf(out, outlen, "%d", g_config.master_port), 0;
-    // redis-benchmark 启动时会查询这两项，给出与 Redis 语义对应的值
     if (strcasecmp(name, "appendonly") == 0)    return snprintf(out, outlen, "%s", g_config.persistence == KVS_PERSIST_JOURNAL ? "yes" : "no"), 0;
     if (strcasecmp(name, "save") == 0)          return snprintf(out, outlen, "%s", ""), 0;
     return -1;
