@@ -7,8 +7,8 @@ SRCS = kvstore.c replication.c hook_tcpserver.c uring_tcp_server.c reactor.c kvs
 INC = -I ./submodule/core -I/usr/include
 
 # 自动检测系统是否已安装 liburing 与 libjemalloc（若未安装则自动使用内置兼容层）
-HAS_URING := $(shell printf '#include <liburing.h>\nint main(){return 0;}' | $(CC) -x c - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
-HAS_JEMALLOC := $(shell printf '#include <jemalloc/jemalloc.h>\nint main(){return 0;}' | $(CC) -x c - -ljemalloc -o /dev/null 2>/dev/null && echo 1 || echo 0)
+HAS_URING := $(shell printf '\\x23include <liburing.h>\nint main(){return 0;}' | $(CC) -x c - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
+HAS_JEMALLOC := $(shell printf '\\x23include <jemalloc/jemalloc.h>\nint main(){return 0;}' | $(CC) -x c - -ljemalloc -o /dev/null 2>/dev/null && echo 1 || echo 0)
 
 LIBS = -L ./submodule -lntyco
 ifeq ($(HAS_URING), 1)
