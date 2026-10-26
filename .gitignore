@@ -1,19 +1,17 @@
-# 编译产物（每台机器自己编译）
+# 编译产物
 kvstore
-slavekvstore/kvstore_slave
-slavekvstore/slaveserver
 Testcase
-slavekvstore/Testcase
 echo_client
 echo_server
-submodule/objs/
-submodule/bin/
+hiredis_test
+submodule/core/*.o
+submodule/libntyco.a
 *.o
 
-# 运行时数据（每台机器自己的）
+# 运行时持久化与日志数据
+*.rdb
+*.aof
+*.tmp
 journal.txt
 snapshot.txt
-slavekvstore/journal_slave.txt
-slavekvstore/snapshot_slave.txt
-hiredis_test
 *.log

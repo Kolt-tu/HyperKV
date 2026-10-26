@@ -328,6 +328,9 @@ int repl_master_start(const char *bind_ip, int port) {
     g_repl_listenfd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(g_repl_listenfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    setsockopt(g_repl_listenfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;

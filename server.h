@@ -56,7 +56,7 @@ int ws_response(struct conn *c);
 #endif
 #if ENABLE_KVSTORE
 
-static msg_handler kvs_handler;
+static msg_handler kvs_handler __attribute__((unused));
 
 #endif
 // 由 kvstore 提供：网络层每轮等待事件之前调用（处理退出信号、提交 journal 落盘）
@@ -69,5 +69,3 @@ int hook_main(const char *ip, unsigned short port, msg_handler handler);
 int uring_main(const char *ip, unsigned short port, msg_handler handler);
 
 #endif
-
-

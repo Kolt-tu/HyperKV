@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -49,6 +50,8 @@ int set_event(int fd, int event, int flag) {
 static void set_nonblock(int fd) {
 	int flags = fcntl(fd, F_GETFL, 0);
 	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	int one = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
 void conn_buffer_init(struct conn *c) {
@@ -209,6 +212,9 @@ int R_init_server(const char *ip, unsigned short port) {
 
 	int opt = 1;   // 服务重启后可以立刻复用端口，不用等 TIME_WAIT
 	setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+	setsockopt(sockfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
 
 	struct sockaddr_in servaddr;
 	memset(&servaddr, 0, sizeof(servaddr));

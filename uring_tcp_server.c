@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <liburing.h>
+#include "submodule/core/liburing_compat.h"
 #include <netinet/in.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,6 +31,9 @@ int U_init_server(const char *ip, unsigned short port) {
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 	int opt = 1;
 	setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+	setsockopt(sockfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
 
 	struct sockaddr_in serveraddr;
 	memset(&serveraddr, 0, sizeof(struct sockaddr_in));
@@ -175,4 +178,3 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 	}
 	return 0;
 }
-
