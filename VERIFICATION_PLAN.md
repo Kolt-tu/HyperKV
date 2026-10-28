@@ -115,7 +115,7 @@ rm -f snapshot.rdb journal.aof
 #### 2.2 客户端 `kv3` 写入 10w 数据并发送 SAVE
 ```bash
 # 【终端 3: kv3】
-./Testcase 192.168.127.128 2000 snap_write 100000
+./Testcase 192.168.127.128 2000 snap_insert 100000
 ```
 > 写入完毕后自动触发 `SAVE` 指令，观察 `kv1` 日志打印 `[SNAPSHOT] io_uring saved 100000 records to snapshot.rdb`。
 
