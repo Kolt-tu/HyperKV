@@ -460,6 +460,19 @@ static void batch_processing_suite(kvs_cli_t *c, int total_keys) {
 
 /* ---------------- 3. 全量持久化 10w 条数据演示用例 ---------------- */
 
+static void demo_snapshot_insert_only(kvs_cli_t *c, int count) {
+    printf("\n========================================================================================================\n");
+    printf(" 全量持久化 [仅写入数据]: 插入 %d 条数据 (等待测试者在网络助手手动发送 SAVE)\n", count);
+    printf("========================================================================================================\n");
+
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    run_bulk_write_op(c, "全量持久化 - 批量插入数据", "HSET", "snap10w_key", "snap10w_val", 0, count, "+OK\r\n");
+    gettimeofday(&t1, NULL);
+    print_metrics("数据灌入完成 (请在网络助手手动发送 SAVE)", count, TIME_SUB_US(t1, t0), 1, "10w 条数据已在内存，等待手动 SAVE");
+}
+
+
 static void demo_snapshot_write(kvs_cli_t *c, int count) {
     printf("\n========================================================================================================\n");
     printf(" 全量持久化演示 [阶段 1/2]: 插入 %d 条数据 + 发送 SAVE 指令 (io_uring 落盘二进制数据集 + CRC32 校验值)\n", count);
@@ -767,7 +780,8 @@ static void print_usage(const char *prog) {
     printf("    skiptable  (或 4) : Skiptable 引擎独立功能测试 (SSET/SGET/SMOD/SEXIST/SDEL)\n");
     printf("    batch      (或 5) : 批量处理测试 (Pipeline 10w 批量读写 + 四大引擎 MSET/MGET)\n\n");
     printf("  [第四次功能演示专项用例（默认 100000 / 10w 条）]\n");
-    printf("    snap_write    (或 6) : 全量持久化阶段1 —— 插入 10w 条数据并发送 SAVE 指令\n");
+    printf("    snap_write    (或 6) : 全量持久化阶段1 —— 插入 10w 条数据并自动发送 SAVE 指令\n");
+    printf("    snap_insert          : 全量持久化阶段1 —— 仅插入 10w 条数据 (留待网络助手手动发送 SAVE)\n");
     printf("    snap_verify   (或 7) : 全量持久化阶段2 —— 重启后获取 10w 条数据并校验一致性\n");
     printf("    journal_write (或 8) : 增量持久化阶段1 —— 插入 10w 条数据\n");
     printf("    journal_verify(或 9) : 增量持久化阶段2 —— 宕机重启后获取 10w 条数据并校验一致性\n");
@@ -814,6 +828,8 @@ int main(int argc, char *argv[]) {
         batch_processing_suite(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "snap_write") == 0 || strcmp(mode, "6") == 0) {
         demo_snapshot_write(c, custom_count > 0 ? custom_count : 100000);
+    } else if (strcasecmp(mode, "snap_insert") == 0 || strcasecmp(mode, "snap_write_nosave") == 0) {
+        demo_snapshot_insert_only(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "snap_verify") == 0 || strcmp(mode, "7") == 0) {
         demo_snapshot_verify(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "journal_write") == 0 || strcmp(mode, "8") == 0) {
