@@ -698,6 +698,8 @@ static const char *engine_set_op_name(int e) {
  * 三种内存分配器（系统内存 / 内存池 / jemalloc）对比测试函数
  * 在相同的数据规模（如 10w 条 KV 数据）下，分别测试三种分配器的开始状态、峰值状态、结束状态的虚拟内存与物理内存
  */
+int init_kvengine(void);
+int dest_kvengine(void);
 int kvs_mem_run_comparison_bench(int count, char *out_buf, int out_size) {
     if (count <= 0) count = 100000;
     int saved_mode = kvs_mem_get_mode();
@@ -715,8 +717,9 @@ int kvs_mem_run_comparison_bench(int count, char *out_buf, int out_size) {
         "", "(Virtual/Phys)", "(KB / Alloc KB)", "(KB / Alloc KB)", "(KB / Alloc KB)");
 
     for (int m = KVS_ALLOC_SYSTEM; m <= KVS_ALLOC_JEMALLOC; m++) {
-        kvs_flush_all();
+        dest_kvengine();
         kvs_mem_set_mode(m);
+        init_kvengine();
         kvs_mem_record_start();
 
         char key[32], val[64];

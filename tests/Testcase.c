@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/time.h>
+#include <ctype.h>
 #include <stdint.h>
 
 #define TIME_SUB_MS(tv1, tv2) ((long long)((tv1).tv_sec - (tv2).tv_sec) * 1000LL + ((tv1).tv_usec - (tv2).tv_usec) / 1000LL)
@@ -771,6 +772,42 @@ static void bigvalue_testcase(kvs_cli_t *c) {
     }
 }
 
+static int handle_single_op(kvs_cli_t *c, const char *mode, int count) {
+    if (count <= 0) count = 20000;
+    const char *eng = "array";
+    char kpre[32];
+
+    if (strncasecmp(mode, "r", 1) == 0 && strlen(mode) >= 4) eng = "rbtree";
+    else if (strncasecmp(mode, "h", 1) == 0 && strlen(mode) >= 4) eng = "hash";
+    else if (strncasecmp(mode, "s", 1) == 0 && strlen(mode) >= 4) eng = "skiptable";
+
+    snprintf(kpre, sizeof(kpre), "%s_key", eng);
+    char title[128];
+    char upper_cmd[32];
+    for (int i = 0; mode[i] && i < 31; i++) {
+        upper_cmd[i] = (char)toupper((unsigned char)mode[i]);
+        upper_cmd[i + 1] = '\0';
+    }
+
+    if (strstr(upper_cmd, "SET")) {
+        snprintf(title, sizeof(title), "单步操作: %s 插入 %d 条", upper_cmd, count);
+        return run_bulk_write_op(c, title, upper_cmd, kpre, "val_init", 0, count, "+OK\r\n");
+    } else if (strstr(upper_cmd, "GET")) {
+        snprintf(title, sizeof(title), "单步操作: %s 获取并校验 %d 条", upper_cmd, count);
+        return run_bulk_get_verify(c, title, upper_cmd, kpre, "val_init", 0, count);
+    } else if (strstr(upper_cmd, "MOD")) {
+        snprintf(title, sizeof(title), "单步操作: %s 修改 %d 条", upper_cmd, count);
+        return run_bulk_write_op(c, title, upper_cmd, kpre, "val_modified", 0, count, "+OK\r\n");
+    } else if (strstr(upper_cmd, "EXIST")) {
+        snprintf(title, sizeof(title), "单步操作: %s 存在性检查 %d 条", upper_cmd, count);
+        return run_bulk_write_op(c, title, upper_cmd, kpre, NULL, 0, count, ":1\r\n");
+    } else if (strstr(upper_cmd, "DEL")) {
+        snprintf(title, sizeof(title), "单步操作: %s 删除 %d 条", upper_cmd, count);
+        return run_bulk_write_op(c, title, upper_cmd, kpre, NULL, 0, count, ":1\r\n");
+    }
+    return -1;
+}
+
 static void print_usage(const char *prog) {
     printf("Usage: %s <ip> <port> <mode> [count]\n\n", prog);
     printf("  [独立引擎万级功能测试（一个功能一个测试用例，默认 10000 条，可指定 100000）]\n");
@@ -848,6 +885,8 @@ int main(int argc, char *argv[]) {
         article_testcase(c);
     } else if (strcasecmp(mode, "bigvalue") == 0) {
         bigvalue_testcase(c);
+    } else if (handle_single_op(c, mode, custom_count) >= 0) {
+        /* 单步操作执行完成 */
     } else if (strcasecmp(mode, "all") == 0) {
         int n = custom_count > 0 ? custom_count : 20000;
         engine_functional_suite(c, "array", "", n);
