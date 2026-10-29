@@ -32,4 +32,4 @@ $(TESTCASE): tests/Testcase.c
 
 clean:
 	$(MAKE) -C submodule clean
-	rm -rf $(TARGET) $(TESTCASE) echo_server echo_client hiredis_test
+	rm -rf $(TARGET) $(TESTCASE)
