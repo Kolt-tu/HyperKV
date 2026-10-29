@@ -774,8 +774,21 @@ static void bigvalue_testcase(kvs_cli_t *c) {
 
 /* ---------------- 统一通用 10w 测试 (全量/增量/主从通用，仅目标主机不同) ---------------- */
 
-static void unified_test_write(kvs_cli_t *c, int count, int start_idx) {
+static void unified_test_write(kvs_cli_t *c, int count, int start_idx, int auto_append) {
     if (count <= 0) count = 100000;
+    if (auto_append && start_idx == 0) {
+        /* 智能自动追加：向服务端查询当前已有数据量，实现自然顺延写入 */
+        cli_send_cmd(c, 1, (const char *[]){ "DBSIZE" });
+        long rlen = 0;
+        char *r = cli_recv_reply(c, &rlen);
+        long long curr_cnt = (r && r[0] == ':') ? atoll(r + 1) : 0;
+        free(r);
+        if (curr_cnt > 0) {
+            start_idx = (int)curr_cnt;
+            printf(">>> [智能自动追加] 检测到目标主机已有 %lld 条数据，自动顺延从第 %d 条继续追加写入 %d 条 (写入范围: %d ~ %d)\n",
+                   curr_cnt, start_idx, count, start_idx, start_idx + count - 1);
+        }
+    }
     char title[128];
     snprintf(title, sizeof(title), "10w 统一测试 - 批量写入 %d 条 (起始: %d)", count, start_idx);
     printf("\n========================================================================================================\n");
@@ -889,15 +902,16 @@ int main(int argc, char *argv[]) {
     int         port = atoi(argv[2]);
     const char *mode = argv[3];
     int         custom_count = (argc >= 5) ? atoi(argv[4]) : 0;
-    int         start_idx = (argc >= 6) ? atoi(argv[5]) : 0;
+    int         has_start = (argc >= 6);
+    int         start_idx = has_start ? atoi(argv[5]) : 0;
 
     kvs_cli_t *c = cli_connect(ip, (unsigned short)port);
 
     if (strcasecmp(mode, "write") == 0 || strcasecmp(mode, "insert") == 0) {
-        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx);
+        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx, has_start ? 0 : 1);
     } else if (strcasecmp(mode, "write2") == 0 || strcasecmp(mode, "insert2") == 0) {
-        unified_test_write(c, custom_count > 0 ? custom_count : 50000, 50000);
-        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx);
+        unified_test_write(c, custom_count > 0 ? custom_count : 50000, 50000, 0);
+        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx, has_start ? 0 : 1);
     } else if (strcasecmp(mode, "verify") == 0 || strcasecmp(mode, "read") == 0 || strcasecmp(mode, "check") == 0) {
         unified_test_verify(c, custom_count > 0 ? custom_count : 100000, start_idx);
     } else if (strcasecmp(mode, "qps") == 0 || strcmp(mode, "0") == 0) {
