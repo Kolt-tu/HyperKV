@@ -1152,7 +1152,7 @@ static void kvs_shutdown(int signum) {
     if (g_config.role == KVS_ROLE_SLAVE) {
         /* 从机不写本地持久化文件 */
     } else if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
-        per_save_snapshot();
+        /* King演示规范：只做收到save指令保存，不做退出保存 */ // per_save_snapshot();
     } else {
         journal_close();
     }
