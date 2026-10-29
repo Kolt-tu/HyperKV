@@ -869,9 +869,9 @@ int main(int argc, char *argv[]) {
         demo_snapshot_insert_only(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "snap_verify") == 0 || strcmp(mode, "7") == 0) {
         demo_snapshot_verify(c, custom_count > 0 ? custom_count : 100000);
-    } else if (strcasecmp(mode, "journal_write") == 0 || strcmp(mode, "8") == 0) {
+    } else if (strcasecmp(mode, "journal_write") == 0 || strcasecmp(mode, "jouranal_write") == 0 || strcmp(mode, "8") == 0) {
         demo_journal_write(c, custom_count > 0 ? custom_count : 100000);
-    } else if (strcasecmp(mode, "journal_verify") == 0 || strcmp(mode, "9") == 0) {
+    } else if (strcasecmp(mode, "journal_verify") == 0 || strcasecmp(mode, "jouranal_verify") == 0 || strcmp(mode, "9") == 0) {
         demo_journal_verify(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "repl_write1") == 0 || strcmp(mode, "10") == 0) {
         demo_repl_write_part1(c, custom_count > 0 ? custom_count : 50000);
