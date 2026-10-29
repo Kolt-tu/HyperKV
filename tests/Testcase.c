@@ -290,7 +290,8 @@ static int run_bulk_get_verify(kvs_cli_t *c, const char *case_title, const char 
     free(sbuf);
 
     char detail[128];
-    snprintf(detail, sizeof(detail), "数据一致: %d/%d (100%%)", match_cnt, count);
+    double pct = count > 0 ? (double)match_cnt * 100.0 / (double)count : 0.0;
+    snprintf(detail, sizeof(detail), "数据一致: %d/%d (%.1f%%)", match_cnt, count, pct);
     print_metrics(case_title, count, TIME_SUB_US(t1, t0), match_cnt == count, detail);
     return (match_cnt == count) ? 0 : -1;
 }
@@ -303,8 +304,6 @@ static void unified_test_write(kvs_cli_t *c, int count, int start_idx, int auto_
         long long curr = cli_get_dbsize(c);
         if (curr > 0) {
             start_idx = (int)curr;
-            printf("[自动顺延] 检测到已有 %lld 条数据，自动从第 %d 条顺延写入 %d 条 (%d ~ %d)\n",
-                   curr, start_idx, count, start_idx, start_idx + count - 1);
         }
     }
     char title[64];
