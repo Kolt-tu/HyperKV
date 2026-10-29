@@ -849,7 +849,7 @@ static int handle_single_op(kvs_cli_t *c, const char *mode, int count) {
 static void print_usage(const char *prog) {
     printf("Usage: %s <ip> <port> <mode> [count] [start_idx]\n\n", prog);
     printf("  [核心统一测试（全量/增量/主从通用，唯一的变量只是目标主机 IP/端口）]\n");
-    printf("    write  (或 insert) : 向目标主机写入数据 (默认 100000 条，可指定 count 与 start_idx)\n");
+    printf("    write  (或 insert) : 向目标主机写入数据 (默认 100000 条，可指定 count 与 start_idx)\n    write2 (或 insert2): 向目标主机写入第二批数据 (默认从 50000 开始写 50000 条)\n");
     printf("    verify (或 check)  : 从目标主机读取并验证数据 100%% 一致 (默认 100000 条)\n\n");
     printf("  [独立引擎万级功能测试（一个功能一个测试用例，默认 10000 条，可指定 100000）]\n");
     printf("    array      (或 1) : Array 引擎独立功能测试 (SET/GET/MOD/EXIST/DEL)\n");
@@ -894,6 +894,9 @@ int main(int argc, char *argv[]) {
     kvs_cli_t *c = cli_connect(ip, (unsigned short)port);
 
     if (strcasecmp(mode, "write") == 0 || strcasecmp(mode, "insert") == 0) {
+        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx);
+    } else if (strcasecmp(mode, "write2") == 0 || strcasecmp(mode, "insert2") == 0) {
+        unified_test_write(c, custom_count > 0 ? custom_count : 50000, 50000);
         unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx);
     } else if (strcasecmp(mode, "verify") == 0 || strcasecmp(mode, "read") == 0 || strcasecmp(mode, "check") == 0) {
         unified_test_verify(c, custom_count > 0 ? custom_count : 100000, start_idx);
