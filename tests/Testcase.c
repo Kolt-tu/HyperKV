@@ -772,6 +772,44 @@ static void bigvalue_testcase(kvs_cli_t *c) {
     }
 }
 
+/* ---------------- 统一通用 10w 测试 (全量/增量/主从通用，仅目标主机不同) ---------------- */
+
+static void unified_test_write(kvs_cli_t *c, int count, int start_idx) {
+    if (count <= 0) count = 100000;
+    char title[128];
+    snprintf(title, sizeof(title), "10w 统一测试 - 批量写入 %d 条 (起始: %d)", count, start_idx);
+    printf("\n========================================================================================================\n");
+    printf(" %s\n", title);
+    printf("========================================================================================================\n");
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    run_bulk_write_op(c, title, "HSET", "kvs_10w_key", "kvs_10w_val", start_idx, count, "+OK\r\n");
+    gettimeofday(&t1, NULL);
+    print_metrics("数据写入完成", count, TIME_SUB_US(t1, t0), 1, "数据已入库 (可直接在网络助手查 DBSIZE 或发 SAVE)");
+}
+
+static void unified_test_verify(kvs_cli_t *c, int count, int start_idx) {
+    if (count <= 0) count = 100000;
+    char title[128];
+    snprintf(title, sizeof(title), "10w 统一测试 - 读取并校验 %d 条 (起始: %d)", count, start_idx);
+    printf("\n========================================================================================================\n");
+    printf(" %s\n", title);
+    printf("========================================================================================================\n");
+
+    /* 若是从机，稍作等待同步到位 */
+    for (int wait_i = 0; wait_i < 50; wait_i++) {
+        cli_send_cmd(c, 1, (const char *[]){ "DBSIZE" });
+        long rlen = 0;
+        char *r = cli_recv_reply(c, &rlen);
+        long long cnt = (r && r[0] == ':') ? atoll(r + 1) : 0;
+        free(r);
+        if (cnt >= (start_idx + count)) break;
+        usleep(100000);
+    }
+
+    run_bulk_get_verify(c, title, "HGET", "kvs_10w_key", "kvs_10w_val", start_idx, count);
+}
+
 static int handle_single_op(kvs_cli_t *c, const char *mode, int count) {
     if (count <= 0) count = 20000;
     const char *eng = "array";
@@ -809,7 +847,10 @@ static int handle_single_op(kvs_cli_t *c, const char *mode, int count) {
 }
 
 static void print_usage(const char *prog) {
-    printf("Usage: %s <ip> <port> <mode> [count]\n\n", prog);
+    printf("Usage: %s <ip> <port> <mode> [count] [start_idx]\n\n", prog);
+    printf("  [核心统一测试（全量/增量/主从通用，唯一的变量只是目标主机 IP/端口）]\n");
+    printf("    write  (或 insert) : 向目标主机写入数据 (默认 100000 条，可指定 count 与 start_idx)\n");
+    printf("    verify (或 check)  : 从目标主机读取并验证数据 100%% 一致 (默认 100000 条)\n\n");
     printf("  [独立引擎万级功能测试（一个功能一个测试用例，默认 10000 条，可指定 100000）]\n");
     printf("    array      (或 1) : Array 引擎独立功能测试 (SET/GET/MOD/EXIST/DEL)\n");
     printf("    rbtree     (或 2) : RBTree 引擎独立功能测试 (RSET/RGET/RMOD/REXIST/RDEL)\n");
@@ -848,10 +889,15 @@ int main(int argc, char *argv[]) {
     int         port = atoi(argv[2]);
     const char *mode = argv[3];
     int         custom_count = (argc >= 5) ? atoi(argv[4]) : 0;
+    int         start_idx = (argc >= 6) ? atoi(argv[5]) : 0;
 
     kvs_cli_t *c = cli_connect(ip, (unsigned short)port);
 
-    if (strcasecmp(mode, "qps") == 0 || strcmp(mode, "0") == 0) {
+    if (strcasecmp(mode, "write") == 0 || strcasecmp(mode, "insert") == 0) {
+        unified_test_write(c, custom_count > 0 ? custom_count : 100000, start_idx);
+    } else if (strcasecmp(mode, "verify") == 0 || strcasecmp(mode, "read") == 0 || strcasecmp(mode, "check") == 0) {
+        unified_test_verify(c, custom_count > 0 ? custom_count : 100000, start_idx);
+    } else if (strcasecmp(mode, "qps") == 0 || strcmp(mode, "0") == 0) {
         qps_benchmark_10w(c, custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "array") == 0 || strcmp(mode, "1") == 0) {
         engine_functional_suite(c, "array", "", custom_count > 0 ? custom_count : 20000);
