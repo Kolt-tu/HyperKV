@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 
 #define J_TAG_WRITE  1
@@ -314,17 +315,41 @@ static int sync_before_sleep(void) {
 }
 
 int journal_open(const char *path, int fsync_policy) {
-    j_fd = open(path, O_WRONLY | O_CREAT, 0644);
+    if (j_fd >= 0) return 0;
+
+    j_fd = open(path, O_RDWR | O_CREAT, 0644);
     if (j_fd < 0) {
         LOG_ERROR("open journal %s failed: %s", path, strerror(errno));
         return -1;
     }
     j_policy = fsync_policy;
     j_file_end = lseek(j_fd, 0, SEEK_END);
+
+    /* 如果文件末尾存在整文件校验尾部 #CRC32:xxxxxxxx\r\n (正好 17 字节)，将其剥离以便继续追加新写入 */
+    if (j_file_end >= 17) {
+        char tail[18] = {0};
+        if (pread(j_fd, tail, 17, j_file_end - 17) == 17) {
+            if (memcmp(tail, "#CRC32:", 7) == 0 && tail[15] == 13 && tail[16] == 10) {
+                if (ftruncate(j_fd, j_file_end - 17) == 0) {
+                    j_file_end = lseek(j_fd, 0, SEEK_END);
+                }
+            }
+        }
+    }
+
     j_written = j_synced = j_file_end;
     j_last_fsync_ms = now_ms();
     j_stat_commands = j_stat_writes = j_stat_fsyncs = j_stat_bytes = 0;
     j_running_crc32 = 0;
+
+    /* 继承已有内容的 CRC32，使后续追加命令能继续保持整文件累计 CRC32 */
+    if (j_file_end > 0) {
+        void *map = mmap(NULL, (size_t)j_file_end, PROT_READ, MAP_PRIVATE, j_fd, 0);
+        if (map != MAP_FAILED) {
+            j_running_crc32 = kvs_crc32(0, map, (size_t)j_file_end);
+            munmap(map, (size_t)j_file_end);
+        }
+    }
 
     int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &j_ring, 0);
     if (ret == 0) {
@@ -339,25 +364,17 @@ int journal_open(const char *path, int fsync_policy) {
 }
 
 /*
- * 增量持久化追加执行命令（带 @CRC32:<8位十六进制校验值>:<命令长度>\r\n 校验头）
- * 保存格式：
- *   @CRC32:a1b2c3d4:37\r\n*3\r\n$3\r\nSET\r\n...
+ * 增量持久化追加执行命令（纯 RESP 指令流 + 整文件累计 CRC32）
+ * 保存格式：标准 RESP 指令（如 *3\r\n$3\r\nSET\r\n...），不再逐条加帧头
  */
 void journal_feed(const char *data, size_t len) {
     if (j_fd < 0 || !data || len == 0) return;
 
-    uint32_t crc = kvs_crc32(0, data, len);
-    j_running_crc32 = kvs_crc32(j_running_crc32, data, len);
-
-    char hdr[64];
-    int hlen = snprintf(hdr, sizeof(hdr), "@CRC32:%08x:%zu\r\n", crc, len);
-    if (hlen <= 0) return;
-
-    if (buf_append(&j_active, hdr, (size_t)hlen) < 0 ||
-        buf_append(&j_active, data, len) < 0) {
+    if (buf_append(&j_active, data, len) < 0) {
         LOG_ERROR("journal buffer malloc failed, %zu bytes dropped", len);
         return;
     }
+    j_running_crc32 = kvs_crc32(j_running_crc32, data, len);
     j_stat_commands++;
 }
 
@@ -425,8 +442,18 @@ int journal_flush_all(void) {
 
 void journal_close(void) {
     if (j_fd < 0) return;
+
+    /* 在文件尾部追加整文件 CRC32 校验尾部（#CRC32:<8位十六进制>\r\n） */
+    if (j_file_end > 0 || j_active.len > 0 || j_flight.len > 0) {
+        char ftr[32];
+        int flen = snprintf(ftr, sizeof(ftr), "#CRC32:%08x\r\n", j_running_crc32);
+        if (flen > 0) {
+            buf_append(&j_active, ftr, (size_t)flen);
+        }
+    }
+
     journal_flush_all();
-    LOG_INFO("journal: %llu commands, %llu writes, %llu fsyncs, %llu bytes, crc32=0x%08x",
+    LOG_INFO("journal: %llu commands, %llu writes, %llu fsyncs, %llu bytes, whole_file_crc32=0x%08x",
              j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes, j_running_crc32);
     if (j_use_uring) io_uring_queue_exit(&j_ring);
     close(j_fd);

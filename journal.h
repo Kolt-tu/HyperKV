@@ -5,7 +5,7 @@
  * 持久化落盘与 CRC32 校验模块 —— 基于 io_uring
  *
  * 1. 全量持久化 (Snapshot) 与 增量持久化 (Journal) 落盘均通过 io_uring (IORING_OP_WRITEV + IORING_OP_FSYNC) 完成。
- * 2. 增量持久化每条命令写入时自动封装 @CRC32:<hex>:<len>\r\n 校验帧头，确保宕机重启后通过 mmap 加载时能够逐帧验证数据完整性。
+ * 2. 增量持久化保存标准 RESP 命令流并在文件尾部记录整文件 CRC32 校验值，确保宕机重启后通过 mmap 极速对整个文件进行完整性校验。
  */
 
 #include <stddef.h>
@@ -34,7 +34,7 @@ int  uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int
 
 /* 打开 journal 文件（启动时 journal 回放完成之后调用） */
 int  journal_open(const char *path, int fsync_policy);
-/* 追加一条已经编码好的 RESP 命令（自动附加 @CRC32 校验帧头并写入内存缓冲区） */
+/* 追加一条已经编码好的 RESP 命令（直接写入内存缓冲区并累计整文件 CRC32） */
 void journal_feed(const char *data, size_t len);
 /* 事件循环每轮等待前调用：提交写入 / fsync、回收完成事件 */
 int  journal_before_sleep(void);

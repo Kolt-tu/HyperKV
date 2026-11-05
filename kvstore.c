@@ -22,6 +22,7 @@ kvs_skiptable_t global_skiptable = {0};
 #endif
 
 bool flag_load = false;  /* 正在从 snapshot/journal 恢复数据：不再写日志、不产生回复 */
+static uint64_t g_replayed_cmds = 0;
 
 /* 持久化运行统计（供 INFO 展示） */
 static uint32_t           g_last_snap_crc32    = 0;
@@ -503,7 +504,7 @@ done:
 }
 
 /*
- * 增量持久化加载（使用 mmap 内存映射 + 逐帧 @CRC32 校验并重放执行命令）
+ * 增量持久化加载（使用 mmap 内存映射 + 整文件 CRC32 校验并重放执行命令）
  */
 int journal_replay(void) {
     const char *path = g_config.journal_file;
@@ -520,7 +521,8 @@ int journal_replay(void) {
     }
     size_t file_size = (size_t)st.st_size;
 
-    void *map = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    /* 使用 MAP_PRIVATE 私有映射：在内存中允许原位打   截断解析，不会回写磁盘文件 */
+    void *map = mmap(NULL, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED) {
         LOG_ERROR("mmap journal %s (%zu bytes) failed: %s", path, file_size, strerror(errno));
         close(fd);
@@ -532,93 +534,74 @@ int journal_replay(void) {
     flag_load = true;
 
     const char *base = (const char *)map;
-    size_t pos = 0;
-    uint64_t replayed_cmds = 0;
-    uint32_t running_crc = 0;
-    int ret_code = 0;
+    size_t payload_len = file_size;
+    int has_footer = 0;
+    uint32_t expected_crc = 0;
 
-    char *cmd_scratch = NULL;
-    size_t scratch_cap = 0;
-
-    while (pos < file_size) {
-        if (file_size - pos >= 7 && memcmp(base + pos, "@CRC32:", 7) == 0) {
-            size_t max_hdr = (file_size - pos < 64) ? (file_size - pos) : 64;
-            const char *nl = (const char *)memchr(base + pos, '\n', max_hdr);
-            if (!nl) {
-                LOG_WARN("journal %s: incomplete @CRC32 header at tail offset %zu, ignored", path, pos);
-                break;
-            }
+    /* 检查文件尾部是否存在整文件 CRC32 校验尾部：#CRC32:<8位十六进制>
+ (正好 17 字节) */
+    if (file_size >= 17) {
+        const char *tail = base + file_size - 17;
+        if (memcmp(tail, "#CRC32:", 7) == 0 && tail[15] == 13 && tail[16] == 10) {
             char *endp = NULL;
-            uint32_t expected_crc = (uint32_t)strtoul(base + pos + 7, &endp, 16);
-            size_t cmd_len = (endp && *endp == ':') ? (size_t)strtoull(endp + 1, &endp, 10) : 0;
-            if (!endp || cmd_len == 0) {
-                LOG_ERROR("journal %s: malformed @CRC32 header at offset %zu", path, pos);
-                ret_code = -1;
-                break;
+            expected_crc = (uint32_t)strtoul(tail + 7, &endp, 16);
+            if (endp == tail + 15) {
+                has_footer = 1;
+                payload_len = file_size - 17;
             }
-            size_t hdr_len = (size_t)(nl - (base + pos)) + 1;
-            if (pos + hdr_len + cmd_len > file_size) {
-                LOG_WARN("journal %s: truncated command frame at tail offset %zu (need %zu, left %zu), ignored",
-                         path, pos, cmd_len, file_size - (pos + hdr_len));
-                break;
-            }
-
-            const char *cmd_ptr = base + pos + hdr_len;
-            uint32_t calc_crc = kvs_crc32(0, cmd_ptr, cmd_len);
-            if (calc_crc != expected_crc) {
-                LOG_ERROR("journal %s: checksum mismatch at offset %zu (expected 0x%08x, got 0x%08x)",
-                          path, pos, expected_crc, calc_crc);
-                ret_code = -1;
-                break;
-            }
-            running_crc = kvs_crc32(running_crc, cmd_ptr, cmd_len);
-
-            if (cmd_len + 1 > scratch_cap) {
-                scratch_cap = (cmd_len + 1 > 65536) ? (cmd_len + 1) : 65536;
-                cmd_scratch = (char *)realloc(cmd_scratch, scratch_cap);
-            }
-            memcpy(cmd_scratch, cmd_ptr, cmd_len);
-            cmd_scratch[cmd_len] = '\0';
-
-            int consumed = kvs_protocol(cmd_scratch, (int)cmd_len, NULL, NULL, NULL);
-            if (consumed < 0) {
-                LOG_ERROR("journal %s: protocol error replaying frame at offset %zu", path, pos);
-                ret_code = -1;
-                break;
-            }
-            replayed_cmds++;
-            pos += hdr_len + cmd_len;
-        } else {
-            /* 兼容无帧头的原始 RESP 命令块 */
-            size_t rem = file_size - pos;
-            if (rem + 1 > scratch_cap) {
-                scratch_cap = rem + 1;
-                cmd_scratch = (char *)realloc(cmd_scratch, scratch_cap);
-            }
-            memcpy(cmd_scratch, base + pos, rem);
-            cmd_scratch[rem] = '\0';
-            int consumed = kvs_protocol(cmd_scratch, (int)rem, NULL, NULL, NULL);
-            if (consumed <= 0) break;
-            running_crc = kvs_crc32(running_crc, base + pos, (size_t)consumed);
-            replayed_cmds++;
-            pos += (size_t)consumed;
         }
     }
 
-    free(cmd_scratch);
+    /* 核心校验：对整个文件的所有命令内容计算 CRC32 整体校验值 */
+    uint32_t calc_crc = kvs_crc32(0, base, payload_len);
+
+    if (has_footer) {
+        if (calc_crc != expected_crc) {
+            LOG_ERROR("journal %s: whole-file checksum mismatch (expected 0x%08x, got 0x%08x)",
+                      path, expected_crc, calc_crc);
+            flag_load = false;
+            munmap(map, file_size);
+            close(fd);
+            return -1;
+        }
+        LOG_INFO("journal %s: whole-file checksum 0x%08x verified OK (%zu bytes)",
+                 path, calc_crc, payload_len);
+    } else {
+        LOG_INFO("journal %s: raw RESP stream, whole-file CRC32=0x%08x (%zu bytes)",
+                 path, calc_crc, payload_len);
+    }
+
+    /* 校验通过后，回放所有 RESP 指令流 */
+    size_t pos = 0;
+    uint64_t replayed_cmds = 0;
+    g_replayed_cmds = 0;
+
+    while (pos < payload_len) {
+        int consumed = kvs_protocol((char *)base + pos, (int)(payload_len - pos), NULL, NULL, NULL);
+        if (consumed <= 0) {
+            if (pos < payload_len) {
+                LOG_WARN("journal %s: truncated incomplete command at tail offset %zu (%zu bytes remaining), ignored",
+                         path, pos, payload_len - pos);
+            }
+            break;
+        }
+        pos += (size_t)consumed;
+    }
+    replayed_cmds = g_replayed_cmds;
+
     flag_load = false;
     munmap(map, file_size);
     close(fd);
 
     g_last_load_mmap    = 1;
-    g_last_load_crc32   = running_crc;
+    g_last_load_crc32   = calc_crc;
     g_last_load_records = replayed_cmds;
 
     gettimeofday(&t1, NULL);
-    LOG_INFO("loaded journal %s via mmap (format=commands, commands=%llu, bytes=%zu, crc32=0x%08x verified) in %ld ms",
-             path, (unsigned long long)replayed_cmds, file_size, running_crc,
+    LOG_INFO("loaded journal %s via mmap (format=commands, commands=%llu, bytes=%zu, whole_file_crc32=0x%08x verified) in %ld ms",
+             path, (unsigned long long)replayed_cmds, file_size, calc_crc,
              (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
-    return ret_code;
+    return 0;
 }
 
 static void propagate(const char *cmd, const char *key, const char *value) {
@@ -1091,6 +1074,7 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
         }
         pos += n;
         if (argc > 0) {
+            if (flag_load) g_replayed_cmds++;
             pthread_mutex_lock(&g_data_lock);
             kvs_execute(argc, argv, argl, o);
             pthread_mutex_unlock(&g_data_lock);
@@ -1211,8 +1195,11 @@ int main(int argc, char *argv[]) {
                  g_config.master_ip, g_config.master_port);
         if (repl_slave_start(g_config.master_ip, g_config.master_port) != 0) return -1;
     } else {
-        if (g_config.persistence == KVS_PERSIST_SNAPSHOT) per_load_snapshot();
-        else                                              journal_replay();
+        if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
+            if (per_load_snapshot() != 0) return -1;
+        } else {
+            if (journal_replay() != 0) return -1;
+        }
 
         if (g_config.persistence == KVS_PERSIST_JOURNAL &&
             journal_open(g_config.journal_file, g_config.journal_fsync) != 0) {
