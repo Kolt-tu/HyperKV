@@ -1,6 +1,6 @@
 #include "journal.h"
 #include "log.h"
-#include "submodule/core/liburing_compat.h"
+#include "liburing_compat.h"
 
 #include <errno.h>
 #include <fcntl.h>

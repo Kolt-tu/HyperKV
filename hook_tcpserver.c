@@ -1,14 +1,8 @@
 #include "nty_coroutine.h"
-
 #include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <errno.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-
 #include "server.h"
 #include "log.h"
 
@@ -57,17 +51,16 @@ void server_reader(void *arg) {
             if (rlen > 0) memmove(rbuf, rbuf + consumed, rlen);
         }
 
-        /* 在发送回复给客户端前，确保本批写命令已提交至 io_uring 落盘及主从复制队列 */
+        /* 提交落盘及主从复制 */
         kvs_before_sleep();
 
         if (wlen > 0) {
             ssize_t sent = nty_send(fd, wbuf, wlen, 0);
-            if (sent < (ssize_t)wlen) goto out;
+            if (sent < (ssize_t)wlen) break;
             wlen = 0;
         }
     }
 
-out:
     LOG_DEBUG("client disconnected: fd=%d (ntyco coroutine)", fd);
     nty_close(fd);
     free(rbuf);
@@ -79,34 +72,28 @@ static unsigned short g_hook_port = 2000;
 
 void server(void *arg) {
     (void)arg;
-    unsigned short port = g_hook_port;
-
     int fd = nty_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return;
 
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-#endif
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&reuse, sizeof(reuse));
 
-    struct sockaddr_in local, remote;
+    struct sockaddr_in local;
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
-    local.sin_port = htons(port);
-    if (inet_pton(AF_INET, g_hook_ip, &local.sin_addr) != 1) {
-        LOG_ERROR("invalid bind address: %s", g_hook_ip);
-        exit(1);
-    }
+    local.sin_port = htons(g_hook_port);
+    inet_pton(AF_INET, g_hook_ip, &local.sin_addr);
+
     if (bind(fd, (struct sockaddr *)&local, sizeof(struct sockaddr_in)) < 0) {
-        LOG_ERROR("bind %s:%d failed: %s", g_hook_ip, port, strerror(errno));
+        LOG_ERROR("bind %s:%d failed", g_hook_ip, g_hook_port);
         exit(1);
     }
 
     listen(fd, 1024);
-    LOG_INFO("ntyco coroutine server listening on %s:%d", g_hook_ip, port);
+    LOG_INFO("ntyco coroutine server listening on %s:%d", g_hook_ip, g_hook_port);
 
     while (1) {
+        struct sockaddr_in remote;
         socklen_t len = sizeof(struct sockaddr_in);
         int cli_fd = nty_accept(fd, (struct sockaddr *)&remote, &len);
         if (cli_fd < 0) continue;
@@ -122,17 +109,6 @@ void server(void *arg) {
     }
 }
 
-/* 后台定时协程：负责处理退出信号、everysec 定时 fsync 及主从复制事件唤醒 */
-static void before_sleep_co(void *arg) {
-    (void)arg;
-    while (1) {
-        int t = kvs_before_sleep();
-        if (t < 0 || t > 10) t = 10;
-        if (t == 0) t = 1;
-        nty_coroutine_sleep(t);
-    }
-}
-
 int hook_main(const char *ip, unsigned short port, msg_handler handler) {
     kvs_handler = handler;
     g_hook_ip = ip;
@@ -140,9 +116,6 @@ int hook_main(const char *ip, unsigned short port, msg_handler handler) {
 
     nty_coroutine *co = NULL;
     nty_coroutine_create(&co, server, NULL);
-    nty_coroutine *bs_co = NULL;
-    nty_coroutine_create(&bs_co, before_sleep_co, NULL);
-
     nty_schedule_run();
     return 0;
 }

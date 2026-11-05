@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include "submodule/core/liburing_compat.h"
+#include "liburing_compat.h"
 #include <netinet/in.h>
 #include <string.h>
 #include <unistd.h>

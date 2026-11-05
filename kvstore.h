@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include <ctype.h>
 
-#include "submodule/core/jemalloc_compat.h"
+#include "jemalloc_compat.h"
 #include "server.h"
 #include "mempool.h"
 #include "replication.h"

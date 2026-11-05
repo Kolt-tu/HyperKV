@@ -1,7 +1,7 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #define _GNU_SOURCE
 #include "mempool.h"
-#include "submodule/core/jemalloc_compat.h"
+#include "jemalloc_compat.h"
 
 #include <stdlib.h>
 #include <string.h>
