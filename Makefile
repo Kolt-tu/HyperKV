@@ -2,6 +2,7 @@ CC = gcc
 CFLAGS = -O2 -Wall -g
 TARGET = kvstore
 TESTCASE = Testcase
+EBPF_TARGET = ebpf_sync
 
 SRCS = kvstore.c replication.c hook_tcpserver.c uring_tcp_server.c reactor.c kvs_array.c kvs_rbtree.c kvs_hash.c kvs_skiptable.c mempool.c config.c log.c journal.c
 INC = -I ./submodule/core -I/usr/include
@@ -19,7 +20,7 @@ ifeq ($(HAS_JEMALLOC), 1)
 endif
 LIBS += -ldl -lpthread
 
-all: submodule/libntyco.a $(TARGET) $(TESTCASE)
+all: submodule/libntyco.a $(TARGET) $(TESTCASE) $(EBPF_TARGET)
 
 submodule/libntyco.a:
 	$(MAKE) -C submodule
@@ -30,6 +31,11 @@ $(TARGET): $(SRCS) submodule/libntyco.a
 $(TESTCASE): tests/Testcase.c
 	$(CC) $(CFLAGS) -o $(TESTCASE) tests/Testcase.c -lpthread
 
+$(EBPF_TARGET): ebpf_sync.c
+	$(CC) $(CFLAGS) -o $(EBPF_TARGET) ebpf_sync.c -lpthread
+
+ebpf: $(EBPF_TARGET)
+
 clean:
 	$(MAKE) -C submodule clean
-	rm -rf $(TARGET) $(TESTCASE)
+	rm -rf $(TARGET) $(TESTCASE) $(EBPF_TARGET)

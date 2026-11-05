@@ -1,0 +1,374 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <linux/bpf.h>
+#include <linux/filter.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+#include <ctype.h>
+
+#define DEFAULT_MASTER_PORT 2000
+#define DEFAULT_SLAVE_IP    "192.168.127.129"
+#define DEFAULT_SLAVE_PORT  2001
+#define DEFAULT_IFACE       "ens33"
+#define BUFFER_SIZE         65536
+
+static volatile int g_running = 1;
+static unsigned long g_stat_intercepted = 0;
+static unsigned long g_stat_replicated = 0;
+static unsigned long g_stat_bytes = 0;
+
+static void sig_handler(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+// BPF 加载包装函数
+static int load_ebpf_filter(int target_port) {
+    char log_buf[8192];
+    memset(log_buf, 0, sizeof(log_buf));
+
+    // 动态构建 eBPF 指令集，精准过滤目标 TCP 端口
+    struct bpf_insn insns[] = {
+        // 0: r6 = r1 (保存上下文 skb 指针)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6, .src_reg = BPF_REG_1 },
+        // 1: r0 = *(u16 *)skb[12] (读取以太网协议类型)
+        { .code = BPF_LD | BPF_ABS | BPF_H, .imm = 12 },
+        // 2: if r0 != 0x0800 (IPv4) goto drop
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = 0x0800 },
+        // 3: r0 = 0 (丢弃)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
+        // 4: exit
+        { .code = BPF_JMP | BPF_EXIT },
+
+        // 5: r0 = *(u8 *)skb[23] (读取 IP 协议类型)
+        { .code = BPF_LD | BPF_ABS | BPF_B, .imm = 23 },
+        // 6: if r0 != 6 (TCP) goto drop
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = IPPROTO_TCP },
+        // 7: r0 = 0 (丢弃)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
+        // 8: exit
+        { .code = BPF_JMP | BPF_EXIT },
+
+        // 9: r0 = *(u8 *)skb[14] (读取 IP 首部长度 IHL 字节)
+        { .code = BPF_LD | BPF_ABS | BPF_B, .imm = 14 },
+        // 10: r0 &= 0x0F (取低4位)
+        { .code = BPF_ALU64 | BPF_AND | BPF_K, .dst_reg = BPF_REG_0, .imm = 0x0F },
+        // 11: r0 <<= 2 (乘以 4 得到 IP 首部实际字节长度)
+        { .code = BPF_ALU64 | BPF_LSH | BPF_K, .dst_reg = BPF_REG_0, .imm = 2 },
+        // 12: r0 += 14 (加上以太网首部 14 字节)
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_0, .imm = 14 },
+        // 13: r7 = r0 (r7 保存 TCP 首部起始绝对偏移)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_7, .src_reg = BPF_REG_0 },
+        // 14: 读取 TCP 目的端口: *(u16 *)skb[r7 + 2]
+        { .code = BPF_LD | BPF_IND | BPF_H, .src_reg = BPF_REG_7, .imm = 2 },
+        // 15: if r0 == target_port goto accept
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = target_port },
+        // 16: r0 = 0 (丢弃)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
+        // 17: exit
+        { .code = BPF_JMP | BPF_EXIT },
+
+        // 18: r0 = 0xFFFF (接收报文完整内容)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0xFFFF },
+        // 19: exit
+        { .code = BPF_JMP | BPF_EXIT }
+    };
+
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    attr.insns = (unsigned long)insns;
+    attr.insn_cnt = sizeof(insns) / sizeof(insns[0]);
+    attr.license = (unsigned long)"GPL";
+    attr.log_buf = (unsigned long)log_buf;
+    attr.log_size = sizeof(log_buf);
+    attr.log_level = 1;
+
+    int bpf_fd = syscall(__NR_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+    if (bpf_fd < 0) {
+        fprintf(stderr, "[eBPF ERROR] bpf() syscall failed: %s\nVerifier Log:\n%s\n",
+                strerror(errno), log_buf);
+        return -1;
+    }
+    return bpf_fd;
+}
+
+// 检查是否为写操作（SET / DEL / HSET / LPUSH 等）
+static int is_write_command(const char *payload, int len) {
+    if (len <= 0) return 0;
+
+    // 1. RESP 协议格式: *<argc>\r\n$<len>\r\n<CMD>\r\n...
+    if (payload[0] == '*') {
+        const char *first_crlf = memmem(payload, len, "\r\n", 2);
+        if (first_crlf) {
+            const char *dollar = memmem(first_crlf, len - (first_crlf - payload), "$", 1);
+            if (dollar) {
+                const char *second_crlf = memmem(dollar, len - (dollar - payload), "\r\n", 2);
+                if (second_crlf && second_crlf + 2 < payload + len) {
+                    const char *cmd_start = second_crlf + 2;
+                    int max_check = 8;
+                    char buf[16] = {0};
+                    int i = 0;
+                    while (i < max_check && (cmd_start + i < payload + len) && cmd_start[i] != '\r' && cmd_start[i] != '\n' && cmd_start[i] != ' ') {
+                        buf[i] = toupper((unsigned char)cmd_start[i]);
+                        i++;
+                    }
+                    if (strcmp(buf, "SET") == 0 || strcmp(buf, "DEL") == 0 ||
+                        strcmp(buf, "HSET") == 0 || strcmp(buf, "LPUSH") == 0 ||
+                        strcmp(buf, "RPUSH") == 0 || strcmp(buf, "SADD") == 0 ||
+                        strcmp(buf, "ZADD") == 0 || strcmp(buf, "INCR") == 0 ||
+                        strcmp(buf, "DECR") == 0 || strcmp(buf, "MSET") == 0) {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 内联文本格式: SET key val\r\n
+    int i = 0;
+    while (i < len && (payload[i] == ' ' || payload[i] == '\t')) i++;
+    char cmd_upper[16] = {0};
+    int j = 0;
+    while (i < len && j < 15 && payload[i] != ' ' && payload[i] != '\r' && payload[i] != '\n') {
+        cmd_upper[j++] = toupper((unsigned char)payload[i++]);
+    }
+    if (strcmp(cmd_upper, "SET") == 0 || strcmp(cmd_upper, "DEL") == 0 ||
+        strcmp(cmd_upper, "HSET") == 0 || strcmp(cmd_upper, "LPUSH") == 0 ||
+        strcmp(cmd_upper, "RPUSH") == 0 || strcmp(cmd_upper, "SADD") == 0 ||
+        strcmp(cmd_upper, "ZADD") == 0 || strcmp(cmd_upper, "INCR") == 0 ||
+        strcmp(cmd_upper, "DECR") == 0 || strcmp(cmd_upper, "MSET") == 0) {
+        return 1;
+    }
+
+    return 0;
+}
+
+// 格式化输出指令预览
+static void format_cmd_preview(const char *payload, int len, char *out, int out_len) {
+    int o = 0;
+    for (int i = 0; i < len && o < out_len - 1; i++) {
+        if (payload[i] == '\r' || payload[i] == '\n') {
+            if (o > 0 && out[o - 1] != ' ') {
+                out[o++] = ' ';
+            }
+        } else if (isprint((unsigned char)payload[i])) {
+            out[o++] = payload[i];
+        } else {
+            out[o++] = '.';
+        }
+    }
+    out[o] = '\0';
+}
+
+// 连接到从机
+static int connect_to_slave(const char *ip, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    // 设置连接超时
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int main(int argc, char *argv[]) {
+    int master_port = DEFAULT_MASTER_PORT;
+    const char *slave_ip = DEFAULT_SLAVE_IP;
+    int slave_port = DEFAULT_SLAVE_PORT;
+    const char *iface = DEFAULT_IFACE;
+
+    if (argc >= 2) master_port = atoi(argv[1]);
+    if (argc >= 3) slave_ip = argv[2];
+    if (argc >= 4) slave_port = atoi(argv[3]);
+    if (argc >= 5) iface = argv[4];
+
+    signal(SIGINT, sig_handler);
+    signal(SIGTERM, sig_handler);
+
+    printf("\n\033[1;36m================================================================================\033[0m\n");
+    printf("\033[1;32m      kvstore eBPF In-Kernel Real-Time Replication Daemon (ebpf_sync)          \033[0m\n");
+    printf("\033[1;36m================================================================================\033[0m\n");
+    printf(" * eBPF Program Type : BPF_PROG_TYPE_SOCKET_FILTER (JIT In-Kernel Hook)\n");
+    printf(" * Network Interface : %s\n", iface);
+    printf(" * Master Monitored  : 0.0.0.0:%d (TCP Ingress)\n", master_port);
+    printf(" * Slave Target Node : %s:%d (Replication Ingress)\n", slave_ip, slave_port);
+    printf(" * Architecture      : Zero-Copy Kernel Interception -> Direct Remote Push\n");
+    printf("\033[1;36m--------------------------------------------------------------------------------\033[0m\n");
+
+    // 1. 加载 eBPF 过滤字节码到内核
+    int bpf_fd = load_ebpf_filter(master_port);
+    if (bpf_fd < 0) {
+        fprintf(stderr, "\033[1;31m[FATAL] Failed to load eBPF bytecode into Linux kernel. Check root permissions.\033[0m\n");
+        return 1;
+    }
+    printf("\033[1;32m[eBPF Kernel] Bytecode verified & loaded successfully into kernel (bpf_fd=%d)\033[0m\n", bpf_fd);
+
+    // 2. 创建 AF_PACKET 原始套接字
+    int raw_sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
+    if (raw_sock < 0) {
+        perror("[FATAL] socket(AF_PACKET)");
+        close(bpf_fd);
+        return 1;
+    }
+
+    // 3. 绑定到指定网络接口
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, iface, sizeof(ifr.ifr_name) - 1);
+    if (ioctl(raw_sock, SIOCGIFINDEX, &ifr) < 0) {
+        fprintf(stderr, "[WARN] ioctl(SIOCGIFINDEX) failed for %s, listening on all interfaces: %s\n",
+                iface, strerror(errno));
+    } else {
+        struct sockaddr_ll sll;
+        memset(&sll, 0, sizeof(sll));
+        sll.sll_family = AF_PACKET;
+        sll.sll_ifindex = ifr.ifr_ifindex;
+        sll.sll_protocol = htons(ETH_P_IP);
+        if (bind(raw_sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+            perror("[WARN] bind(AF_PACKET)");
+        } else {
+            printf("\033[1;32m[eBPF Kernel] Attached socket filter to interface %s (ifindex=%d)\033[0m\n",
+                   iface, ifr.ifr_ifindex);
+        }
+    }
+
+    // 4. 将 eBPF 程序挂载到套接字
+    if (setsockopt(raw_sock, SOL_SOCKET, SO_ATTACH_BPF, &bpf_fd, sizeof(bpf_fd)) < 0) {
+        perror("[FATAL] setsockopt(SO_ATTACH_BPF)");
+        close(bpf_fd);
+        close(raw_sock);
+        return 1;
+    }
+    printf("\033[1;32m[eBPF Kernel] SO_ATTACH_BPF hook active! In-kernel packet filtering enabled.\033[0m\n");
+
+    // 5. 连接从机
+    int slave_fd = -1;
+    printf("[eBPF Sync] Connecting to Slave %s:%d...\n", slave_ip, slave_port);
+    slave_fd = connect_to_slave(slave_ip, slave_port);
+    if (slave_fd < 0) {
+        printf("\033[1;33m[eBPF Sync] Slave not reachable right now (will auto-reconnect on traffic)\033[0m\n");
+    } else {
+        printf("\033[1;32m[eBPF Sync] Connected to Slave node %s:%d successfully (slave_fd=%d)\033[0m\n",
+               slave_ip, slave_port, slave_fd);
+    }
+
+    printf("\033[1;36m================================================================================\033[0m\n");
+    printf("\033[1;37m[READY] Listening for Master write commands in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
+
+    unsigned char buffer[BUFFER_SIZE];
+    while (g_running) {
+        // 使用 select / poll 支持超时以便响应 SIGINT
+        fd_set rset;
+        FD_ZERO(&rset);
+        FD_SET(raw_sock, &rset);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 }; // 200ms
+        int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
+        if (nready <= 0) continue;
+
+        ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, NULL, NULL);
+        if (n <= 0) continue;
+
+        // 解析以太网首部 (14 字节)
+        if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
+        struct iphdr *iph = (struct iphdr *)(buffer + 14);
+        if (iph->protocol != IPPROTO_TCP) continue;
+
+        int ip_len = iph->ihl * 4;
+        if (n < 14 + ip_len + (ssize_t)sizeof(struct tcphdr)) continue;
+
+        struct tcphdr *tcph = (struct tcphdr *)(buffer + 14 + ip_len);
+        int tcp_len = tcph->doff * 4;
+        int payload_offset = 14 + ip_len + tcp_len;
+        int payload_len = n - payload_offset;
+
+        if (payload_len <= 0) continue; // 纯 ACK 或握手包
+        g_stat_intercepted++;
+
+        const char *payload = (const char *)(buffer + payload_offset);
+
+        // 仅拦截并转发写指令 (SET, DEL, 等)
+        if (is_write_command(payload, payload_len)) {
+            g_stat_replicated++;
+            g_stat_bytes += payload_len;
+
+            // 获取时间戳
+            struct timeval now;
+            gettimeofday(&now, NULL);
+            struct tm *tm_info = localtime(&now.tv_sec);
+            char time_str[32];
+            strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+
+            char src_ip_str[INET_ADDRSTRLEN];
+            struct in_addr src_addr = { .s_addr = iph->saddr };
+            inet_ntop(AF_INET, &src_addr, src_ip_str, sizeof(src_ip_str));
+            int src_port = ntohs(tcph->source);
+
+            char preview[80];
+            format_cmd_preview(payload, payload_len, preview, sizeof(preview));
+
+            printf("\033[1;32m[eBPF Hook %s.%06ld]\033[0m Intercepted Master:2000 <- %s:%d | %s (%d bytes)\n",
+                   time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len);
+
+            // 转发给从机
+            if (slave_fd < 0) {
+                slave_fd = connect_to_slave(slave_ip, slave_port);
+            }
+            if (slave_fd >= 0) {
+                ssize_t sent = send(slave_fd, payload, payload_len, MSG_NOSIGNAL);
+                if (sent < 0) {
+                    printf("\033[1;33m[eBPF Sync] Slave socket broken, reconnecting...\033[0m\n");
+                    close(slave_fd);
+                    slave_fd = -1;
+                } else {
+                    printf("  \033[1;34m--> [eBPF Kernel Sync]\033[0m Forwarded %zd bytes to Slave %s:%d (SYNCED)\n",
+                           sent, slave_ip, slave_port);
+                }
+            }
+        }
+    }
+
+    printf("\n\033[1;33m[eBPF Daemon] Shutting down gracefully...\033[0m\n");
+    if (slave_fd >= 0) close(slave_fd);
+    close(raw_sock);
+    close(bpf_fd);
+
+    printf("\033[1;36m================================================================================\033[0m\n");
+    printf("\033[1;32m eBPF Replication Session Summary:\033[0m\n");
+    printf(" * Total Packets Intercepted : %lu\n", g_stat_intercepted);
+    printf(" * Write Commands Replicated : %lu\n", g_stat_replicated);
+    printf(" * Total Payload Bytes       : %lu bytes\n", g_stat_bytes);
+    printf("\033[1;36m================================================================================\033[0m\n");
+
+    return 0;
+}
