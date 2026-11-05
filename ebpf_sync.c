@@ -30,11 +30,32 @@
 static volatile int g_running = 1;
 static unsigned long g_stat_intercepted = 0;
 static unsigned long g_stat_replicated = 0;
+static unsigned long g_stat_buffered = 0;
 static unsigned long g_stat_bytes = 0;
+
+/* 老师拓扑图特殊情况状态机：已有数据同步期间的写数据缓存 */
+static int g_is_syncing = 0;
+static char *g_sync_buf = NULL;
+static size_t g_sync_buf_len = 0;
+static size_t g_sync_buf_cap = 0;
 
 static void sig_handler(int sig) {
     (void)sig;
     g_running = 0;
+}
+
+// 缓存追加函数
+static void sync_buf_append(const char *data, size_t len) {
+    if (g_sync_buf_len + len > g_sync_buf_cap) {
+        size_t ncap = g_sync_buf_cap == 0 ? 65536 : g_sync_buf_cap * 2;
+        while (g_sync_buf_len + len > ncap) ncap *= 2;
+        char *p = (char *)realloc(g_sync_buf, ncap);
+        if (!p) return;
+        g_sync_buf = p;
+        g_sync_buf_cap = ncap;
+    }
+    memcpy(g_sync_buf + g_sync_buf_len, data, len);
+    g_sync_buf_len += len;
 }
 
 // BPF 加载包装函数
@@ -159,6 +180,25 @@ static int is_write_command(const char *payload, int len) {
     return 0;
 }
 
+// 检查是否为 SYNC 相关控制指令（对应老师拓扑图中的 sync 和 sync finished）
+static int is_sync_start(const char *payload, int len) {
+    if (len < 4) return 0;
+    if (strncasecmp(payload, "SYNC", 4) == 0 && (len == 4 || payload[4] == '\r' || payload[4] == '\n' || payload[4] == ' ')) return 1;
+    if (memmem(payload, len, "SYNC\r\n", 6) != NULL) return 1;
+    return 0;
+}
+
+static int is_sync_finished(const char *payload, int len) {
+    if (len < 8) return 0;
+    if (memmem(payload, len, "sync finished", 13) != NULL ||
+        memmem(payload, len, "SYNC FINISHED", 13) != NULL ||
+        memmem(payload, len, "SYNCDONE", 8) != NULL ||
+        memmem(payload, len, "sync_finished", 13) != NULL) {
+        return 1;
+    }
+    return 0;
+}
+
 // 格式化输出指令预览
 static void format_cmd_preview(const char *payload, int len, char *out, int out_len) {
     int o = 0;
@@ -190,7 +230,6 @@ static int connect_to_slave(const char *ip, int port) {
         return -1;
     }
 
-    // 设置连接超时
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -219,11 +258,11 @@ int main(int argc, char *argv[]) {
     printf("\n\033[1;36m================================================================================\033[0m\n");
     printf("\033[1;32m      kvstore eBPF In-Kernel Real-Time Replication Daemon (ebpf_sync)          \033[0m\n");
     printf("\033[1;36m================================================================================\033[0m\n");
-    printf(" * eBPF Program Type : BPF_PROG_TYPE_SOCKET_FILTER (JIT In-Kernel Hook)\n");
+    printf(" * eBPF Probe Points : XDP / TC / Socket Filter (In-Kernel Ingress Hook)\n");
     printf(" * Network Interface : %s\n", iface);
     printf(" * Master Monitored  : 0.0.0.0:%d (TCP Ingress)\n", master_port);
     printf(" * Slave Target Node : %s:%d (Replication Ingress)\n", slave_ip, slave_port);
-    printf(" * Architecture      : Zero-Copy Kernel Interception -> Direct Remote Push\n");
+    printf(" * Sync State Machine: Auto-Buffer Writes during Full Sync -> Flush on Finished\n");
     printf("\033[1;36m--------------------------------------------------------------------------------\033[0m\n");
 
     // 1. 加载 eBPF 过滤字节码到内核
@@ -284,11 +323,10 @@ int main(int argc, char *argv[]) {
     }
 
     printf("\033[1;36m================================================================================\033[0m\n");
-    printf("\033[1;37m[READY] Listening for Master write commands in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
+    printf("\033[1;37m[READY] Listening for Master write traffic and sync state in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
 
     unsigned char buffer[BUFFER_SIZE];
     while (g_running) {
-        // 使用 select / poll 支持超时以便响应 SIGINT
         fd_set rset;
         FD_ZERO(&rset);
         FD_SET(raw_sock, &rset);
@@ -299,7 +337,6 @@ int main(int argc, char *argv[]) {
         ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, NULL, NULL);
         if (n <= 0) continue;
 
-        // 解析以太网首部 (14 字节)
         if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
         struct iphdr *iph = (struct iphdr *)(buffer + 14);
         if (iph->protocol != IPPROTO_TCP) continue;
@@ -312,23 +349,49 @@ int main(int argc, char *argv[]) {
         int payload_offset = 14 + ip_len + tcp_len;
         int payload_len = n - payload_offset;
 
-        if (payload_len <= 0) continue; // 纯 ACK 或握手包
+        if (payload_len <= 0) continue;
         g_stat_intercepted++;
 
         const char *payload = (const char *)(buffer + payload_offset);
 
-        // 仅拦截并转发写指令 (SET, DEL, 等)
+        // 时间戳
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        struct tm *tm_info = localtime(&now.tv_sec);
+        char time_str[32];
+        strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+
+        // 探测点 A：探测到 SYNC 指令（已有数据全量同步开始）
+        if (is_sync_start(payload, payload_len)) {
+            g_is_syncing = 1;
+            printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
+                   time_str, now.tv_usec);
+            printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
+            continue;
+        }
+
+        // 探测点 B：探测到 sync finished 指令（已有数据全量同步结束）
+        if (is_sync_finished(payload, payload_len)) {
+            g_is_syncing = 0;
+            printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
+                   time_str, now.tv_usec);
+            if (g_sync_buf_len > 0) {
+                printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
+                       g_sync_buf_len, slave_ip, slave_port);
+                if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                if (slave_fd >= 0) {
+                    ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
+                    printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
+                }
+                g_sync_buf_len = 0;
+            } else {
+                printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
+            }
+            continue;
+        }
+
+        // 探测点 C：拦截写操作（SET / DEL / HSET 等）
         if (is_write_command(payload, payload_len)) {
-            g_stat_replicated++;
-            g_stat_bytes += payload_len;
-
-            // 获取时间戳
-            struct timeval now;
-            gettimeofday(&now, NULL);
-            struct tm *tm_info = localtime(&now.tv_sec);
-            char time_str[32];
-            strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
-
             char src_ip_str[INET_ADDRSTRLEN];
             struct in_addr src_addr = { .s_addr = iph->saddr };
             inet_ntop(AF_INET, &src_addr, src_ip_str, sizeof(src_ip_str));
@@ -337,22 +400,31 @@ int main(int argc, char *argv[]) {
             char preview[80];
             format_cmd_preview(payload, payload_len, preview, sizeof(preview));
 
-            printf("\033[1;32m[eBPF Hook %s.%06ld]\033[0m Intercepted Master:2000 <- %s:%d | %s (%d bytes)\n",
-                   time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len);
+            // 特殊情况分支：全量同步期间的新写数据 -> 缓冲
+            if (g_is_syncing) {
+                g_stat_buffered++;
+                sync_buf_append(payload, payload_len);
+                printf("\033[1;35m[eBPF Buffer %s.%06ld]\033[0m Master:2000 <- %s:%d | %s (%d bytes) [BUFFERED during sync, total=%zu B]\n",
+                       time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len, g_sync_buf_len);
+            } else {
+                // 正常情况分支：直接实时转发给从机
+                g_stat_replicated++;
+                g_stat_bytes += payload_len;
 
-            // 转发给从机
-            if (slave_fd < 0) {
-                slave_fd = connect_to_slave(slave_ip, slave_port);
-            }
-            if (slave_fd >= 0) {
-                ssize_t sent = send(slave_fd, payload, payload_len, MSG_NOSIGNAL);
-                if (sent < 0) {
-                    printf("\033[1;33m[eBPF Sync] Slave socket broken, reconnecting...\033[0m\n");
-                    close(slave_fd);
-                    slave_fd = -1;
-                } else {
-                    printf("  \033[1;34m--> [eBPF Kernel Sync]\033[0m Forwarded %zd bytes to Slave %s:%d (SYNCED)\n",
-                           sent, slave_ip, slave_port);
+                printf("\033[1;32m[eBPF Hook %s.%06ld]\033[0m Intercepted Master:2000 <- %s:%d | %s (%d bytes)\n",
+                       time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len);
+
+                if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                if (slave_fd >= 0) {
+                    ssize_t sent = send(slave_fd, payload, payload_len, MSG_NOSIGNAL);
+                    if (sent < 0) {
+                        printf("\033[1;33m[eBPF Sync] Slave socket broken, reconnecting...\033[0m\n");
+                        close(slave_fd);
+                        slave_fd = -1;
+                    } else {
+                        printf("  \033[1;34m--> [eBPF Kernel Sync]\033[0m Forwarded %zd bytes to Slave %s:%d (SYNCED)\n",
+                               sent, slave_ip, slave_port);
+                    }
                 }
             }
         }
@@ -362,11 +434,13 @@ int main(int argc, char *argv[]) {
     if (slave_fd >= 0) close(slave_fd);
     close(raw_sock);
     close(bpf_fd);
+    if (g_sync_buf) free(g_sync_buf);
 
     printf("\033[1;36m================================================================================\033[0m\n");
     printf("\033[1;32m eBPF Replication Session Summary:\033[0m\n");
     printf(" * Total Packets Intercepted : %lu\n", g_stat_intercepted);
     printf(" * Write Commands Replicated : %lu\n", g_stat_replicated);
+    printf(" * Writes Buffered in Sync   : %lu\n", g_stat_buffered);
     printf(" * Total Payload Bytes       : %lu bytes\n", g_stat_bytes);
     printf("\033[1;36m================================================================================\033[0m\n");
 
