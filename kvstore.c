@@ -1122,7 +1122,15 @@ int dest_kvengine(void) {
 static volatile sig_atomic_t g_shutdown_signal = 0;
 
 static void handle_exit_signal(int signum) {
+    static volatile sig_atomic_t exiting = 0;
+    if (exiting) _exit(0);
+    exiting = 1;
     g_shutdown_signal = signum;
+    if (g_config.persistence == KVS_PERSIST_JOURNAL) {
+        journal_close();
+    }
+    LOG_INFO("received signal %d (Ctrl+C), kvstore shutting down...", signum);
+    _exit(0);
 }
 
 void kvs_flush_all(void) {
