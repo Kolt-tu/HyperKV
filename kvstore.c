@@ -1129,7 +1129,6 @@ static void handle_exit_signal(int signum) {
     if (g_config.persistence == KVS_PERSIST_JOURNAL) {
         journal_close();
     }
-    LOG_INFO("received signal %d (Ctrl+C), kvstore shutting down...", signum);
     _exit(0);
 }
 
