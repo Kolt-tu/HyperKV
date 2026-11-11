@@ -392,38 +392,20 @@ int main(int argc, char *argv[]) {
 
         // 探测点 C：拦截写操作（SET / DEL / HSET 等）
         if (is_write_command(payload, payload_len)) {
-            char src_ip_str[INET_ADDRSTRLEN];
-            struct in_addr src_addr = { .s_addr = iph->saddr };
-            inet_ntop(AF_INET, &src_addr, src_ip_str, sizeof(src_ip_str));
-            int src_port = ntohs(tcph->source);
-
-            char preview[80];
-            format_cmd_preview(payload, payload_len, preview, sizeof(preview));
-
             // 特殊情况分支：全量同步期间的新写数据 -> 缓冲
             if (g_is_syncing) {
                 g_stat_buffered++;
                 sync_buf_append(payload, payload_len);
-                printf("\033[1;35m[eBPF Buffer %s.%06ld]\033[0m Master:2000 <- %s:%d | %s (%d bytes) [BUFFERED during sync, total=%zu B]\n",
-                       time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len, g_sync_buf_len);
             } else {
-                // 正常情况分支：直接实时转发给从机
+                // 正常情况分支：直接实时静默转发给从机（退出时统一打印统计）
                 g_stat_replicated++;
                 g_stat_bytes += payload_len;
-
-                printf("\033[1;32m[eBPF Hook %s.%06ld]\033[0m Intercepted Master:2000 <- %s:%d | %s (%d bytes)\n",
-                       time_str, now.tv_usec, src_ip_str, src_port, preview, payload_len);
-
                 if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
                 if (slave_fd >= 0) {
                     ssize_t sent = send(slave_fd, payload, payload_len, MSG_NOSIGNAL);
                     if (sent < 0) {
-                        printf("\033[1;33m[eBPF Sync] Slave socket broken, reconnecting...\033[0m\n");
                         close(slave_fd);
                         slave_fd = -1;
-                    } else {
-                        printf("  \033[1;34m--> [eBPF Kernel Sync]\033[0m Forwarded %zd bytes to Slave %s:%d (SYNCED)\n",
-                               sent, slave_ip, slave_port);
                     }
                 }
             }
