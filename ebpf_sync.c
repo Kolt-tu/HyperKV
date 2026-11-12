@@ -200,21 +200,6 @@ static int is_sync_finished(const char *payload, int len) {
 }
 
 // 格式化输出指令预览
-static void format_cmd_preview(const char *payload, int len, char *out, int out_len) {
-    int o = 0;
-    for (int i = 0; i < len && o < out_len - 1; i++) {
-        if (payload[i] == '\r' || payload[i] == '\n') {
-            if (o > 0 && out[o - 1] != ' ') {
-                out[o++] = ' ';
-            }
-        } else if (isprint((unsigned char)payload[i])) {
-            out[o++] = payload[i];
-        } else {
-            out[o++] = '.';
-        }
-    }
-    out[o] = '\0';
-}
 
 // 连接到从机
 static int connect_to_slave(const char *ip, int port) {
