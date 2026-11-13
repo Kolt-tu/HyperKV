@@ -477,11 +477,11 @@ static void parse_info_val(const char *info, const char *key, char *out, size_t 
     out[i] = '\0';
 }
 
-static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
+static void demo_memory_for_engine(kvs_cli_t *c, const char *eng_name, const char *set_cmd, int count) {
     const char *allocs[] = { "system", "mempool", "jemalloc" };
     const char *labels[] = { "系统内存 (glibc)", "内存池 (mempool)", "jemalloc" };
 
-    printf("\n--- 内存三态对比 (system / mempool / jemalloc, 负载: %d 条) ---\n", count);
+    printf("\n--- 内存三态对比 [%s] (system / mempool / jemalloc, 负载: %d 条) ---\n", eng_name, count);
 
     typedef struct {
         long start_vm, start_rss;
@@ -491,7 +491,9 @@ static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
     mem_row_t rows[3];
     memset(rows, 0, sizeof(rows));
 
-    for (int m = 0; m < 3; m++) {
+    const int exec_order[3] = { 1, 2, 0 }; /* 先 mempool/jemalloc 后 system，避免 glibc tcache 残留干扰 Start VM */
+    for (int idx = 0; idx < 3; idx++) {
+        int m = exec_order[idx];
         long rlen = 0;
         char *r = NULL;
 
@@ -502,8 +504,8 @@ static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
         r = cli_recv_reply(c, &rlen); free(r);
 
         char title[64];
-        snprintf(title, sizeof(title), "[%s] 插入数据", allocs[m]);
-        run_bulk_write_op(c, title, "HSET", "mem_key", "mem_val_data", 0, count, "+OK\r\n");
+        snprintf(title, sizeof(title), "[%s/%s] 插入数据", eng_name, allocs[m]);
+        run_bulk_write_op(c, title, set_cmd, "mem_key", "mem_val_data", 0, count, "+OK\r\n");
 
         cli_send_cmd(c, 2, (const char *[]){ "MEMSTAT", "PEAK" });
         r = cli_recv_reply(c, &rlen); free(r);
@@ -526,13 +528,103 @@ static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
         free(minfo);
     }
 
-    printf("\n%-18s | %-12s | %-16s | %-16s | %-16s\n", "分配器方式", "指标类型", "开始状态 (KB)", "峰值状态 (KB)", "结束状态 (KB)");
+    printf("\n[%s] %-12s | %-12s | %-16s | %-16s | %-16s\n", eng_name, "分配器方式", "指标类型", "开始状态 (KB)", "峰值状态 (KB)", "结束状态 (KB)");
     printf("-------------------+--------------+------------------+------------------+------------------\n");
     for (int m = 0; m < 3; m++) {
         printf("%-18s | 物理内存(RSS) | %16ld | %16ld | %16ld\n", labels[m], rows[m].start_rss, rows[m].peak_rss, rows[m].end_rss);
         printf("%-18s | 虚拟内存(VM)  | %16ld | %16ld | %16ld\n", "", rows[m].start_vm, rows[m].peak_vm, rows[m].end_vm);
         printf("-------------------+--------------+------------------+------------------+------------------\n");
     }
+}
+
+static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
+    demo_memory_for_engine(c, "rbtree", "RSET", count);
+    demo_memory_for_engine(c, "hash",   "HSET", count);
+}
+
+static void run_echo_bench(kvs_cli_t *c, int count) {
+    if (count <= 0) count = 10000;
+    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    size_t sbuf_cap = (size_t)win * 64 + 256;
+    char *sbuf = (char *)malloc(sbuf_cap);
+    int ok_cnt = 0;
+
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+
+    int i = 0;
+    while (i < count) {
+        int batch = (count - i < win) ? (count - i) : win;
+        size_t pos = 0;
+        for (int b = 0; b < batch; b++) {
+            memcpy(sbuf + pos, "*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n", 25);
+            pos += 25;
+        }
+        send_all(c->fd, sbuf, pos);
+        for (int b = 0; b < batch; b++) {
+            long rlen = 0;
+            char *r = cli_recv_reply(c, &rlen);
+            if (r && rlen == 5 && memcmp(r, "hello", 5) == 0) ok_cnt++;
+            free(r);
+        }
+        i += batch;
+    }
+
+    gettimeofday(&t1, NULL);
+    free(sbuf);
+    char detail[64];
+    snprintf(detail, sizeof(detail), "成功: %d/%d", ok_cnt, count);
+    print_metrics("ECHO 基准测试", count, TIME_SUB_US(t1, t0), ok_cnt == count, detail);
+}
+
+static void run_save_freq_bench(kvs_cli_t *c, int interval, int total) {
+    if (interval <= 0) interval = 10000;
+    if (total <= 0) total = interval;
+    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    size_t sbuf_cap = (size_t)win * 128 + 1024;
+    char *sbuf = (char *)malloc(sbuf_cap);
+    char line[256];
+    int ok_cnt = 0, saves = 0;
+
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+
+    int done = 0;
+    while (done < total) {
+        int chunk = interval;
+        if (done + chunk > total) chunk = total - done;
+        int rem = chunk;
+        while (rem > 0) {
+            int batch = (rem < win) ? rem : win;
+            size_t pos = 0;
+            for (int b = 0; b < batch; b++) {
+                int idx = done + b;
+                char k[64], v[64];
+                int kl = snprintf(k, sizeof(k), "save_key_%07d", idx);
+                int vl = snprintf(v, sizeof(v), "save_val_%07d", idx);
+                pos += (size_t)snprintf(sbuf + pos, sbuf_cap - pos,
+                                        "*3\r\n$4\r\nHSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+                                        kl, k, vl, v);
+            }
+            send_all(c->fd, sbuf, pos);
+            for (int b = 0; b < batch; b++) {
+                cli_read_line(c, line, sizeof(line));
+                if (strcmp(line, "+OK\r\n") == 0) ok_cnt++;
+            }
+            done += batch;
+            rem -= batch;
+        }
+        cli_send_cmd(c, 1, (const char *[]){ "SAVE" });
+        cli_read_line(c, line, sizeof(line));
+        saves++;
+    }
+
+    gettimeofday(&t1, NULL);
+    free(sbuf);
+    char title[64], detail[64];
+    snprintf(title, sizeof(title), "SAVE (%d/次, 共%d次)", interval, saves);
+    snprintf(detail, sizeof(detail), "成功: %d/%d", ok_cnt, total);
+    print_metrics(title, total, TIME_SUB_US(t1, t0), ok_cnt == total, detail);
 }
 
 /* ---------------- 附加测试：文章 / 大Value / 单步操作 ---------------- */
@@ -713,8 +805,20 @@ int main(int argc, char *argv[]) {
         engine_functional_suite(c, "skiptable", "S", custom_count > 0 ? custom_count : 20000);
     } else if (strcasecmp(mode, "batch") == 0 || strcmp(mode, "5") == 0) {
         batch_processing_suite(c, custom_count > 0 ? custom_count : 100000);
+    } else if (strcasecmp(mode, "echo") == 0) {
+        run_echo_bench(c, custom_count > 0 ? custom_count : 10000);
+    } else if (strcasecmp(mode, "write_set") == 0) {
+        run_bulk_write_op(c, "SET 批量写入", "SET", "kvs_10w_key", "kvs_10w_val", 0, custom_count > 0 ? custom_count : 10000, "+OK\r\n");
+    } else if (strcasecmp(mode, "save_bench") == 0) {
+        int interval = custom_count > 0 ? custom_count : 10000;
+        int total = (argc >= 6 && atoi(argv[5]) > 0) ? atoi(argv[5]) : interval;
+        run_save_freq_bench(c, interval, total);
     } else if (strcasecmp(mode, "mem") == 0 || strcmp(mode, "13") == 0) {
         demo_memory_three_allocators(c, custom_count > 0 ? custom_count : 100000);
+    } else if (strcasecmp(mode, "mem_rbtree") == 0) {
+        demo_memory_for_engine(c, "rbtree", "RSET", custom_count > 0 ? custom_count : 100000);
+    } else if (strcasecmp(mode, "mem_hash") == 0) {
+        demo_memory_for_engine(c, "hash", "HSET", custom_count > 0 ? custom_count : 100000);
     } else if (strcasecmp(mode, "article") == 0) {
         article_testcase(c);
     } else if (strcasecmp(mode, "bigvalue") == 0) {

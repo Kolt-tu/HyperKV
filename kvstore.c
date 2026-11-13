@@ -1,4 +1,7 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#include <malloc.h>
 #include "kvstore.h"
 #include <sched.h>
 #include <unistd.h>
@@ -643,8 +646,9 @@ int journal_replay(void) {
     return 0;
 }
 
-static void propagate(const char *cmd, const char *key, const char *value) {
+static inline void propagate(const char *cmd, const char *key, const char *value) {
     if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
+    if (g_config.persistence != KVS_PERSIST_JOURNAL && !repl_has_slaves()) return;
     if (!key || key[0] == '\0') return;
 
     char op[16];
@@ -803,13 +807,30 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         return wrong_args(o, cmd);
     }
 
+    /* ---------- 0. 默认引擎 SET/GET 零分支快速路径 ---------- */
+    if ((cmd[0] == 'S' || cmd[0] == 's') && (cmd[1] == 'E' || cmd[1] == 'e') &&
+        (cmd[2] == 'T' || cmd[2] == 't') && cmd[3] == '\0') {
+        if (argc != 3) return wrong_args(o, cmd);
+        if (readonly_reject(o)) return;
+        int ret = kvs_array_upsert(&global_array, argv[1], argv[2]);
+        if (ret < 0) return out_error(o, "ERR set failed");
+        propagate(cmd, argv[1], argv[2]);
+        return out_status(o, "OK");
+    }
+    if ((cmd[0] == 'G' || cmd[0] == 'g') && (cmd[1] == 'E' || cmd[1] == 'e') &&
+        (cmd[2] == 'T' || cmd[2] == 't') && cmd[3] == '\0') {
+        if (argc != 2) return wrong_args(o, cmd);
+        char *v = kvs_array_get(&global_array, argv[1]);
+        if (!v) return out_null(o);
+        return out_bulk(o, v, (int)strlen(v));
+    }
+
     /* ---------- 1. 单键数据命令：SET/GET/DEL/MOD/EXIST(S) ---------- */
     if ((e = match_engine_cmd(cmd, "SET")) >= 0) {
         if (argc != 3) return wrong_args(o, cmd);
         if (readonly_reject(o)) return;
-        kvs_engine_t *eng = &g_engines[e];
-        int ret = eng->set(argv[1], argv[2]);
-        if (ret == 1) ret = eng->mod(argv[1], argv[2]);
+        int ret = (e == 0) ? kvs_array_upsert(&global_array, argv[1], argv[2]) : g_engines[e].set(argv[1], argv[2]);
+        if (ret == 1) ret = g_engines[e].mod(argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
@@ -1109,6 +1130,7 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
     static __thread int   argl[KVS_MAX_ARGS];
 
     int pos = 0;
+    int locked = 0;
     while (pos < length) {
         int argc = 0;
         int n;
@@ -1118,26 +1140,31 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
 
         if (n == 0) break;
         if (n < 0) {
+            if (locked) pthread_mutex_unlock(&g_data_lock);
             out_error(o, "ERR Protocol error");
             return -1;
         }
         pos += n;
         if (argc > 0) {
             if (flag_load) g_replayed_cmds++;
-            if (strcasecmp(argv[0], "ECHO") == 0) {
-                if (argc != 2) wrong_args(o, argv[0]);
+            const char *c0 = argv[0];
+            if ((c0[0] == 'E' || c0[0] == 'e') && strcasecmp(c0, "ECHO") == 0) {
+                if (argc != 2) wrong_args(o, c0);
                 else out_bulk(o, argv[1], argl[1]);
-            } else if (strcasecmp(argv[0], "PING") == 0) {
+            } else if ((c0[0] == 'P' || c0[0] == 'p') && strcasecmp(c0, "PING") == 0) {
                 if (argc == 1) out_raw(o, "+PONG\r\n", 7);
                 else if (argc == 2) out_bulk(o, argv[1], argl[1]);
-                else wrong_args(o, argv[0]);
+                else wrong_args(o, c0);
             } else {
-                pthread_mutex_lock(&g_data_lock);
+                if (!locked) {
+                    pthread_mutex_lock(&g_data_lock);
+                    locked = 1;
+                }
                 kvs_execute(argc, argv, argl, o);
-                pthread_mutex_unlock(&g_data_lock);
             }
         }
     }
+    if (locked) pthread_mutex_unlock(&g_data_lock);
     return pos;
 }
 
@@ -1192,10 +1219,7 @@ static void handle_exit_signal(int signum) {
 
 void kvs_flush_all(void) {
     dest_kvengine();
-    if (kvs_mem_get_mode() == KVS_ALLOC_MEMPOOL) {
-        pool_destroy();
-        pool_init(4 * 1024 * 1024);
-    }
+    kvs_mem_flush_reset();
     init_kvengine();
 }
 

@@ -508,17 +508,18 @@ static void *je_arena_alloc(size_t n) {
             pthread_mutex_unlock(&g_je_bins[b].lock);
             return NULL;
         }
-        je_extent_t *ext = (je_extent_t *)sys_raw_malloc(sizeof(je_extent_t));
+        size_t hdr_off = (sizeof(je_extent_t) + 63) & ~(size_t)63;
+        je_extent_t *ext = (je_extent_t *)mem;
         ext->base = mem;
         ext->size = JE_EXTENT_SIZE;
-        ext->total_slots = JE_EXTENT_SIZE / rsize;
+        ext->total_slots = (JE_EXTENT_SIZE - hdr_off) / rsize;
         ext->used_slots = 0;
         ext->bin_idx = b;
         ext->next = g_je_bins[b].extents;
         g_je_bins[b].extents = ext;
 
         for (size_t i = 0; i < ext->total_slots; i++) {
-            free_node *fn = (free_node *)((char *)mem + i * rsize);
+            free_node *fn = (free_node *)((char *)mem + hdr_off + i * rsize);
             fn->next = g_je_bins[b].avail;
             g_je_bins[b].avail = fn;
         }
@@ -576,12 +577,19 @@ static void je_arena_purge_unused(void) {
             size_t retained = 0;
             g_je_bins[b].avail = NULL;
             je_extent_t *kept_list = NULL;
+            size_t hdr_off = (sizeof(je_extent_t) + 63) & ~(size_t)63;
             while (ext) {
                 je_extent_t *next = ext->next;
                 if (retained < 1) {
-                    madvise(ext->base, ext->size, MADV_DONTNEED);
-                    for (size_t i = 0; i < ext->total_slots; i++) {
-                        free_node *fn = (free_node *)((char *)ext->base + i * g_je_bins[b].reg_size);
+                    size_t nslots = (ext->size - hdr_off) / g_je_bins[b].reg_size;
+                    madvise((char *)ext->base + 4096, ext->size - 4096, MADV_DONTNEED);
+                    ext->base = ext;
+                    ext->size = JE_EXTENT_SIZE;
+                    ext->total_slots = nslots;
+                    ext->used_slots = 0;
+                    ext->bin_idx = b;
+                    for (size_t i = 0; i < nslots; i++) {
+                        free_node *fn = (free_node *)((char *)ext->base + hdr_off + i * g_je_bins[b].reg_size);
                         fn->next = g_je_bins[b].avail;
                         g_je_bins[b].avail = fn;
                     }
@@ -589,10 +597,11 @@ static void je_arena_purge_unused(void) {
                     kept_list = ext;
                     retained++;
                 } else {
-                    munmap(ext->base, ext->size);
+                    size_t esz = ext->size;
+                    void *ebase = ext->base;
+                    munmap(ebase, esz);
                     size_t m = __atomic_load_n(&g_je_mapped_bytes, __ATOMIC_RELAXED);
-                    if (m >= ext->size) __atomic_sub_fetch(&g_je_mapped_bytes, ext->size, __ATOMIC_RELAXED);
-                    sys_raw_free(ext);
+                    if (m >= esz) __atomic_sub_fetch(&g_je_mapped_bytes, esz, __ATOMIC_RELAXED);
                 }
                 ext = next;
             }
@@ -630,6 +639,16 @@ static kvs_mem_sample_t g_state_start = {0};
 static kvs_mem_sample_t g_state_peak  = {0};
 static kvs_mem_sample_t g_state_end   = {0};
 
+static void sys_glibc_tune_and_warmup(void) {
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 4096);
+    mallopt(M_TOP_PAD, 0);
+    mallopt(M_MXFAST, 0);
+    void *w = sys_raw_malloc(32);
+    if (w) sys_raw_free(w);
+    malloc_trim(0);
+}
+
 void kvs_mem_init(int mode) {
     if (mode < KVS_ALLOC_SYSTEM || mode > KVS_ALLOC_JEMALLOC) mode = KVS_ALLOC_JEMALLOC;
     g_alloc_mode = mode;
@@ -637,6 +656,8 @@ void kvs_mem_init(int mode) {
         pool_init(4 * 1024 * 1024); /* 初始预分配 4MB 分级池 */
     } else if (mode == KVS_ALLOC_JEMALLOC) {
         je_arena_init();
+    } else {
+        sys_glibc_tune_and_warmup();
     }
     kvs_mem_record_start();
 }
@@ -657,6 +678,8 @@ void kvs_mem_set_mode(int mode) {
         pool_init(4 * 1024 * 1024);
     } else if (mode == KVS_ALLOC_JEMALLOC && !g_je_inited) {
         je_arena_init();
+    } else if (mode == KVS_ALLOC_SYSTEM) {
+        sys_glibc_tune_and_warmup();
     }
 }
 
@@ -842,6 +865,18 @@ void kvs_mem_record_peak(void) {
     if (cur.allocated_bytes > g_state_peak.allocated_bytes) g_state_peak.allocated_bytes = cur.allocated_bytes;
     if (cur.mapped_bytes > g_state_peak.mapped_bytes)     g_state_peak.mapped_bytes = cur.mapped_bytes;
     if (cur.resident_bytes > g_state_peak.resident_bytes) g_state_peak.resident_bytes = cur.resident_bytes;
+}
+
+
+void kvs_mem_flush_reset(void) {
+    if (g_alloc_mode == KVS_ALLOC_MEMPOOL) {
+        pool_destroy();
+        pool_init(4 * 1024 * 1024);
+    } else if (g_alloc_mode == KVS_ALLOC_JEMALLOC) {
+        je_arena_purge_unused();
+    } else {
+        malloc_trim(0);
+    }
 }
 
 void kvs_mem_record_end(void) {

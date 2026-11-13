@@ -62,6 +62,7 @@ void   kvs_mem_sample_current(kvs_mem_sample_t *out);
 void   kvs_mem_record_start(void);
 void   kvs_mem_record_peak(void);
 void   kvs_mem_record_end(void);
+void   kvs_mem_flush_reset(void);
 void   kvs_mem_get_report(kvs_mem_report_t *rep);
 int    kvs_mem_format_info(char *buf, int size);
 

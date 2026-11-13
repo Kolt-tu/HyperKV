@@ -10,6 +10,7 @@
 #include <string.h>
 #include "server.h"
 #include "log.h"
+#include "kvstore.h"
 
 /*
  * NtyCo 协程网络模型（持久 epoll 注册 + 批量 accept + 非阻塞直读直写）
@@ -94,10 +95,10 @@ void server_reader(void *arg) {
     ev.data.fd = fd;
     epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, fd, &ev);
 
-    int rsize = BUFFER_INITIAL_SIZE, rlen = 0;
+    int rsize = 65536, rlen = 0;
     char *rbuf = (char *)malloc(rsize);
-    char *wbuf = NULL;
-    int wlen = 0, wsize = 0;
+    int wlen = 0, wsize = 8192;
+    char *wbuf = (char *)malloc(wsize);
 
     if (!rbuf) {
         if (fd >= 0 && fd < HOOK_MAX_FD) g_fd_co[fd] = NULL;
@@ -129,8 +130,9 @@ void server_reader(void *arg) {
             if (rlen > 0) memmove(rbuf, rbuf + consumed, rlen);
         }
 
-        /* 提交落盘及主从复制 */
-        kvs_before_sleep();
+        if (g_config.persistence == KVS_PERSIST_JOURNAL || repl_has_slaves()) {
+            kvs_before_sleep();
+        }
 
         if (wlen > 0) {
             ssize_t sent = fast_co_send(sched, fd, wbuf, wlen);

@@ -192,3 +192,52 @@ int kvs_array_exist(kvs_array_t *elm, char *key) {
     if (elm == NULL || key == NULL) return -1;
     return (array_find_slot(elm, key, NULL) >= 0) ? 0 : 1;
 }
+
+int kvs_array_upsert(kvs_array_t *elm, char *key, char *value) {
+    if (elm == NULL || key == NULL || value == NULL) return -1;
+
+    int bucket = -1;
+    int exist_slot = array_find_slot(elm, key, &bucket);
+    size_t vlen = strlen(value);
+
+    if (exist_slot >= 0) {
+        char *oldv = elm->table[exist_slot].value;
+        if (oldv && strlen(oldv) >= vlen) {
+            memcpy(oldv, value, vlen + 1);
+            return 0;
+        }
+        char *kvalue = (char *)kvs_malloc(vlen + 1);
+        if (kvalue == NULL) return -2;
+        memcpy(kvalue, value, vlen + 1);
+        kvs_free(oldv);
+        elm->table[exist_slot].value = kvalue;
+        return 0;
+    }
+
+    int target_slot = -1;
+    if (g_array_free_top > 0) {
+        target_slot = g_array_free_stk[--g_array_free_top];
+    } else {
+        if (elm->total >= KVS_ARRAY_SIZE) return -1;
+        target_slot = elm->total++;
+    }
+
+    size_t klen = strlen(key);
+    char *kcopy = (char *)kvs_malloc(klen + 1);
+    if (kcopy == NULL) return -2;
+    memcpy(kcopy, key, klen + 1);
+
+    char *kvalue = (char *)kvs_malloc(vlen + 1);
+    if (kvalue == NULL) {
+        kvs_free(kcopy);
+        return -2;
+    }
+    memcpy(kvalue, value, vlen + 1);
+
+    elm->table[target_slot].key = kcopy;
+    elm->table[target_slot].value = kvalue;
+    if (bucket >= 0) {
+        g_array_hash_idx[bucket] = target_slot;
+    }
+    return 0;
+}

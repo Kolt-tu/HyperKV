@@ -33,6 +33,7 @@ int  repl_master_start(const char *bind_ip, int port);
 void repl_feed(const char *data, size_t len);
 // 主机：主线程每轮事件循环调用，把本轮积攒的写命令交给复制线程发送
 void repl_before_sleep(void);
+int  repl_has_slaves(void);
 
 // 从机：启动复制线程，连接主机
 int  repl_slave_start(const char *master_ip, int master_port);

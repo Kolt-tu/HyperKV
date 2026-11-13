@@ -112,6 +112,10 @@ static void slave_close(int idx, const char *reason) {
 
 // 主线程调用（持有 g_data_lock）：把一条写命令追加给所有在线从机
 // 只追加到内存，不做系统调用；唤醒复制线程放到 repl_before_sleep 里每轮事件循环做一次（批量）
+int repl_has_slaves(void) {
+    return ATOMIC_GET(g_online_slaves) > 0;
+}
+
 void repl_feed(const char *data, size_t len) {
     if (ATOMIC_GET(g_online_slaves) == 0) return;
     int need_wake = 0;

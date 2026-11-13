@@ -100,6 +100,7 @@ int   kvs_array_set(kvs_array_t *elm, char *key, char *value);
 char *kvs_array_get(kvs_array_t *elm, char *key);
 int   kvs_array_del(kvs_array_t *elm, char *key);
 int   kvs_array_mod(kvs_array_t *elm, char *key, char *value);
+int   kvs_array_upsert(kvs_array_t *elm, char *key, char *value);
 int   kvs_array_exist(kvs_array_t *elm, char *key);
 #endif
 
