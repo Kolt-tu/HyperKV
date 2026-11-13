@@ -114,27 +114,28 @@ int event_register(int fd, int event) {
 
 // listenfd(sockfd) --> EPOLLIN --> accept_cb
 int accept_cb(int fd) {
+	while (1) {
+		struct sockaddr_in  clientaddr;
+		socklen_t len = sizeof(clientaddr);
 
-	struct sockaddr_in  clientaddr;
-	socklen_t len = sizeof(clientaddr);
+		int clientfd = accept(fd, (struct sockaddr*)&clientaddr, &len);
+		if (clientfd < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+			LOG_WARN("accept failed: %s", strerror(errno));
+			break;
+		}
+		if (clientfd >= CONNECTION_SIZE) {
+			LOG_WARN("too many connections, fd %d >= %d, reject", clientfd, CONNECTION_SIZE);
+			close(clientfd);
+			continue;
+		}
 
-	int clientfd = accept(fd, (struct sockaddr*)&clientaddr, &len);
-	if (clientfd < 0) {
-		LOG_WARN("accept failed: %s", strerror(errno));
-		return -1;
+		set_nonblock(clientfd);
+		event_register(clientfd, EPOLLIN);
+
+		LOG_DEBUG("client connected: %s:%d fd=%d",
+		          inet_ntoa(clientaddr.sin_addr), ntohs(clientaddr.sin_port), clientfd);
 	}
-	if (clientfd >= CONNECTION_SIZE) {
-		LOG_WARN("too many connections, fd %d >= %d, reject", clientfd, CONNECTION_SIZE);
-		close(clientfd);
-		return -1;
-	}
-
-	set_nonblock(clientfd);
-	event_register(clientfd, EPOLLIN);
-
-	LOG_DEBUG("client connected: %s:%d fd=%d",
-	          inet_ntoa(clientaddr.sin_addr), ntohs(clientaddr.sin_port), clientfd);
-
 	return 0;
 }
 
@@ -176,9 +177,18 @@ int recv_cb(int fd) {
     }
 #endif
 
-    // 5. 有回复就切到写事件
+    // 5. 有回复优先尝试直接非阻塞 send，未发完再切到写事件
     if (c->wlength > c->wpos) {
-        set_event(fd, EPOLLOUT, 0);
+        int sent = send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, MSG_NOSIGNAL);
+        if (sent > 0) {
+            c->wpos += sent;
+        }
+        if (c->wpos >= c->wlength) {
+            c->wlength = 0;
+            c->wpos = 0;
+        } else {
+            set_event(fd, EPOLLOUT, 0);
+        }
     }
     return count;
 }
@@ -230,6 +240,7 @@ int R_init_server(const char *ip, unsigned short port) {
 		exit(1);
 	}
 
+	set_nonblock(sockfd);
 	listen(sockfd, 1024);   // redis-benchmark 会瞬间建立几十个连接，backlog 不能太小
 	LOG_INFO("reactor listening on %s:%d", ip, port);
 

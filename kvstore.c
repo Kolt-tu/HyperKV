@@ -1,4 +1,7 @@
+#define _GNU_SOURCE
 #include "kvstore.h"
+#include <sched.h>
+#include <unistd.h>
 #include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -148,14 +151,50 @@ static void out_fmt(kvs_out_t *o, const char *fmt, ...) {
     out_raw(o, tmp, n);
 }
 
-static void out_status(kvs_out_t *o, const char *s) { out_fmt(o, "+%s\r\n", s); }
+static void out_status(kvs_out_t *o, const char *s) {
+    if (!o || !o->buf || !s) return;
+    if (s[0] == 'O' && s[1] == 'K' && s[2] == '\0') {
+        out_raw(o, "+OK\r\n", 5);
+        return;
+    }
+    int n = (int)strlen(s);
+    if (out_reserve(o, n + 3) < 0) return;
+    char *dst = *o->buf + *o->len;
+    dst[0] = '+';
+    memcpy(dst + 1, s, n);
+    dst[1 + n] = '\r';
+    dst[2 + n] = '\n';
+    *o->len += n + 3;
+}
 static void out_error(kvs_out_t *o, const char *s)  { out_fmt(o, "-%s\r\n", s); }
 static void out_int(kvs_out_t *o, long long v)      { out_fmt(o, ":%lld\r\n", v); }
 static void out_null(kvs_out_t *o)                  { out_raw(o, "$-1\r\n", 5); }
 static void out_bulk(kvs_out_t *o, const char *s, int n) {
-    out_fmt(o, "$%d\r\n", n);
-    out_raw(o, s, n);
-    out_raw(o, "\r\n", 2);
+    if (!o || !o->buf || n < 0) return;
+    char hdr[32];
+    int hlen = 0;
+    hdr[hlen++] = '$';
+    if (n == 0) {
+        hdr[hlen++] = '0';
+    } else {
+        char digits[20];
+        int d = 0, v = n;
+        while (v > 0) {
+            digits[d++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+        while (d > 0) hdr[hlen++] = digits[--d];
+    }
+    hdr[hlen++] = '\r';
+    hdr[hlen++] = '\n';
+    int total = hlen + n + 2;
+    if (out_reserve(o, total) < 0) return;
+    char *dst = *o->buf + *o->len;
+    memcpy(dst, hdr, hlen);
+    if (n > 0) memcpy(dst + hlen, s, n);
+    dst[hlen + n] = '\r';
+    dst[hlen + n + 1] = '\n';
+    *o->len += total;
 }
 
 /* =====================================================================
@@ -752,7 +791,17 @@ int kvs_mem_run_comparison_bench(int count, char *out_buf, int out_size) {
 static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     const char *cmd = argv[0];
     int e;
-    (void)argl;
+
+    /* 高频无锁健康检查/网络回显优先分发 */
+    if (strcasecmp(cmd, "ECHO") == 0) {
+        if (argc != 2) return wrong_args(o, cmd);
+        return out_bulk(o, argv[1], argl[1]);
+    }
+    if (strcasecmp(cmd, "PING") == 0) {
+        if (argc == 1) return out_raw(o, "+PONG\r\n", 7);
+        if (argc == 2) return out_bulk(o, argv[1], argl[1]);
+        return wrong_args(o, cmd);
+    }
 
     /* ---------- 1. 单键数据命令：SET/GET/DEL/MOD/EXIST(S) ---------- */
     if ((e = match_engine_cmd(cmd, "SET")) >= 0) {
@@ -822,7 +871,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
 
     /* ---------- 3. 管理与监控命令 ---------- */
     if (strcasecmp(cmd, "INFO") == 0) {
-        char info[8192];
+        static __thread char info[8192];
         int n = snprintf(info, sizeof(info),
             "# Server\r\n"
             "role:%s\r\n"
@@ -896,12 +945,12 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
             }
             if (strcasecmp(argv[1], "BENCH") == 0) {
                 int cnt = (argc >= 3) ? atoi(argv[2]) : 100000;
-                char bench_out[4096];
+                static __thread char bench_out[4096];
                 int blen = kvs_mem_run_comparison_bench(cnt, bench_out, sizeof(bench_out));
                 return out_bulk(o, bench_out, blen);
             }
         }
-        char mbuf[2048];
+        static __thread char mbuf[2048];
         int mlen = kvs_mem_format_info(mbuf, sizeof(mbuf));
         return out_bulk(o, mbuf, mlen);
     }
@@ -1075,9 +1124,18 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
         pos += n;
         if (argc > 0) {
             if (flag_load) g_replayed_cmds++;
-            pthread_mutex_lock(&g_data_lock);
-            kvs_execute(argc, argv, argl, o);
-            pthread_mutex_unlock(&g_data_lock);
+            if (strcasecmp(argv[0], "ECHO") == 0) {
+                if (argc != 2) wrong_args(o, argv[0]);
+                else out_bulk(o, argv[1], argl[1]);
+            } else if (strcasecmp(argv[0], "PING") == 0) {
+                if (argc == 1) out_raw(o, "+PONG\r\n", 7);
+                else if (argc == 2) out_bulk(o, argv[1], argl[1]);
+                else wrong_args(o, argv[0]);
+            } else {
+                pthread_mutex_lock(&g_data_lock);
+                kvs_execute(argc, argv, argl, o);
+                pthread_mutex_unlock(&g_data_lock);
+            }
         }
     }
     return pos;
@@ -1176,6 +1234,15 @@ static void usage(const char *prog) {
     printf("  %s <port> <mode>        兼容旧用法，mode: 0->snapshot 1->journal\n", prog);
 }
 
+static void kvs_bind_cpu(int cpu_id) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 2) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu_id % (int)ncpu, &cpuset);
+    sched_setaffinity(0, sizeof(cpuset), &cpuset);
+}
+
 int main(int argc, char *argv[]) {
     config_set_default();
 
@@ -1226,6 +1293,8 @@ int main(int argc, char *argv[]) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+
+    kvs_bind_cpu(0);
 
     if (g_config.network == KVS_NET_REACTOR) {
         reactor_main(g_config.bind, g_config.port, kvs_protocol);

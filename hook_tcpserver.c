@@ -1,5 +1,10 @@
-#include "nty_coroutine.h"
+#include "submodule/core/nty_coroutine.h"
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,15 +12,87 @@
 #include "log.h"
 
 /*
- * NtyCo 协程网络模型
- * 每个客户端连接独立分配一个协程：
- *   nty_recv -> kvs_handler 解析执行（支持半包、Pipeline、批量命令）-> kvs_before_sleep 提交落盘/主从 -> nty_send
+ * NtyCo 协程网络模型（持久 epoll 注册 + 批量 accept + 非阻塞直读直写）
+ * 每个 fd 在连接生命周期内仅注册一次 epoll，仅在 EAGAIN 时让出调度，消除逐次 epoll_ctl 抖动。
  */
+
+#define HOOK_MAX_FD 65536
+static nty_coroutine *g_fd_co[HOOK_MAX_FD];
+
+static void set_sock_fast(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && !(flags & O_NONBLOCK)) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+}
+
+static ssize_t fast_co_recv(nty_schedule *sched, int fd, void *buf, size_t len) {
+    while (1) {
+        ssize_t ret = recv(fd, buf, len, 0);
+        if (ret >= 0) return ret;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (fd >= 0 && fd < HOOK_MAX_FD) {
+                g_fd_co[fd] = sched->curr_thread;
+                nty_coroutine_yield(sched->curr_thread);
+                g_fd_co[fd] = NULL;
+                continue;
+            }
+            return nty_recv(fd, buf, len, 0);
+        }
+        return -1;
+    }
+}
+
+static ssize_t fast_co_send(nty_schedule *sched, int fd, const void *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t ret = send(fd, (const char *)buf + sent, len - sent, MSG_NOSIGNAL);
+        if (ret > 0) {
+            sent += (size_t)ret;
+            continue;
+        }
+        if (ret < 0 && errno == EINTR) continue;
+        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (fd >= 0 && fd < HOOK_MAX_FD) {
+                struct epoll_event ev;
+                ev.events = EPOLLOUT | EPOLLERR | EPOLLHUP;
+                ev.data.fd = fd;
+                epoll_ctl(sched->poller_fd, EPOLL_CTL_MOD, fd, &ev);
+
+                g_fd_co[fd] = sched->curr_thread;
+                nty_coroutine_yield(sched->curr_thread);
+                g_fd_co[fd] = NULL;
+
+                ev.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+                ev.data.fd = fd;
+                epoll_ctl(sched->poller_fd, EPOLL_CTL_MOD, fd, &ev);
+                continue;
+            }
+            ssize_t tail = nty_send(fd, (const char *)buf + sent, len - sent, 0);
+            if (tail <= 0) return -1;
+            sent += (size_t)tail;
+            continue;
+        }
+        return -1;
+    }
+    return (ssize_t)sent;
+}
+
 void server_reader(void *arg) {
     int fd = *(int *)arg;
     free(arg);
 
     LOG_DEBUG("client connected: fd=%d (ntyco coroutine)", fd);
+
+    nty_schedule *sched = nty_coroutine_get_sched();
+    struct epoll_event ev;
+    ev.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+    ev.data.fd = fd;
+    epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, fd, &ev);
 
     int rsize = BUFFER_INITIAL_SIZE, rlen = 0;
     char *rbuf = (char *)malloc(rsize);
@@ -23,6 +100,8 @@ void server_reader(void *arg) {
     int wlen = 0, wsize = 0;
 
     if (!rbuf) {
+        if (fd >= 0 && fd < HOOK_MAX_FD) g_fd_co[fd] = NULL;
+        epoll_ctl(sched->poller_fd, EPOLL_CTL_DEL, fd, NULL);
         nty_close(fd);
         return;
     }
@@ -36,14 +115,13 @@ void server_reader(void *arg) {
             rsize = nsize;
         }
 
-        ssize_t ret = nty_recv(fd, rbuf + rlen, rsize - rlen, 0);
-        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+        ssize_t ret = fast_co_recv(sched, fd, rbuf + rlen, rsize - rlen);
         if (ret <= 0) break;
         rlen += (int)ret;
 
         int consumed = kvs_handler(rbuf, rlen, &wbuf, &wlen, &wsize);
         if (consumed < 0) {
-            if (wlen > 0) nty_send(fd, wbuf, wlen, 0);
+            if (wlen > 0) fast_co_send(sched, fd, wbuf, wlen);
             break;
         }
         if (consumed > 0) {
@@ -55,12 +133,19 @@ void server_reader(void *arg) {
         kvs_before_sleep();
 
         if (wlen > 0) {
-            ssize_t sent = nty_send(fd, wbuf, wlen, 0);
+            ssize_t sent = fast_co_send(sched, fd, wbuf, wlen);
             if (sent < (ssize_t)wlen) break;
             wlen = 0;
         }
+        if (rlen == 0 && fd >= 0 && fd < HOOK_MAX_FD) {
+            g_fd_co[fd] = sched->curr_thread;
+            nty_coroutine_yield(sched->curr_thread);
+            g_fd_co[fd] = NULL;
+        }
     }
 
+    if (fd >= 0 && fd < HOOK_MAX_FD) g_fd_co[fd] = NULL;
+    epoll_ctl(sched->poller_fd, EPOLL_CTL_DEL, fd, NULL);
     LOG_DEBUG("client disconnected: fd=%d (ntyco coroutine)", fd);
     nty_close(fd);
     free(rbuf);
@@ -77,6 +162,9 @@ void server(void *arg) {
 
     int reuse = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (char *)&reuse, sizeof(reuse));
+#endif
 
     struct sockaddr_in local;
     memset(&local, 0, sizeof(local));
@@ -92,30 +180,86 @@ void server(void *arg) {
     listen(fd, 1024);
     LOG_INFO("ntyco coroutine server listening on %s:%d", g_hook_ip, g_hook_port);
 
-    while (1) {
-        struct sockaddr_in remote;
-        socklen_t len = sizeof(struct sockaddr_in);
-        int cli_fd = nty_accept(fd, (struct sockaddr *)&remote, &len);
-        if (cli_fd < 0) continue;
+    nty_schedule *sched = nty_coroutine_get_sched();
+    struct epoll_event ev;
+    ev.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+    ev.data.fd = fd;
+    epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, fd, &ev);
 
-        int *pfd = (int *)malloc(sizeof(int));
-        if (!pfd) {
-            nty_close(cli_fd);
-            continue;
+    while (1) {
+        while (1) {
+            struct sockaddr_in remote;
+            socklen_t len = sizeof(struct sockaddr_in);
+            int cli_fd = accept(fd, (struct sockaddr *)&remote, &len);
+            if (cli_fd < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                break;
+            }
+            set_sock_fast(cli_fd);
+
+            int *pfd = (int *)malloc(sizeof(int));
+            if (!pfd) {
+                nty_close(cli_fd);
+                continue;
+            }
+            *pfd = cli_fd;
+            nty_coroutine *read_co = NULL;
+            nty_coroutine_create(&read_co, server_reader, pfd);
         }
-        *pfd = cli_fd;
-        nty_coroutine *read_co = NULL;
-        nty_coroutine_create(&read_co, server_reader, pfd);
+
+        if (fd >= 0 && fd < HOOK_MAX_FD) {
+            g_fd_co[fd] = sched->curr_thread;
+            nty_coroutine_yield(sched->curr_thread);
+            g_fd_co[fd] = NULL;
+        }
+    }
+}
+
+static void kvs_nty_schedule_run(void) {
+    nty_schedule *sched = nty_coroutine_get_sched();
+    if (!sched) return;
+
+    while (1) {
+        while (!TAILQ_EMPTY(&sched->ready)) {
+            nty_coroutine *co = TAILQ_FIRST(&sched->ready);
+            TAILQ_REMOVE(&sched->ready, co, ready_next);
+            if (co->status & BIT(NTY_COROUTINE_STATUS_FDEOF)) {
+                nty_coroutine_free(co);
+                continue;
+            }
+            nty_coroutine_resume(co);
+        }
+
+        int timeout_ms = kvs_before_sleep();
+        if (timeout_ms < 0 || timeout_ms > 100) timeout_ms = 100;
+
+        int nready = epoll_wait(sched->poller_fd, sched->eventlist, 4096, timeout_ms);
+        if (nready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        for (int i = 0; i < nready; i++) {
+            int fd = sched->eventlist[i].data.fd;
+            if (fd >= 0 && fd < HOOK_MAX_FD) {
+                nty_coroutine *co = g_fd_co[fd];
+                if (co != NULL) {
+                    nty_coroutine_resume(co);
+                }
+            }
+        }
     }
 }
 
 int hook_main(const char *ip, unsigned short port, msg_handler handler) {
+    memset(g_fd_co, 0, sizeof(g_fd_co));
     kvs_handler = handler;
     g_hook_ip = ip;
     g_hook_port = port;
 
     nty_coroutine *co = NULL;
     nty_coroutine_create(&co, server, NULL);
-    nty_schedule_run();
+    kvs_nty_schedule_run();
     return 0;
 }

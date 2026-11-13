@@ -382,6 +382,10 @@ int journal_before_sleep(void) {
     if (j_fd < 0) return -1;
     if (!j_use_uring) return sync_before_sleep();
 
+    if (j_active.len == 0 && j_flight.len == 0 && !j_write_inflight && !j_fsync_inflight) {
+        if (j_policy != JOURNAL_FSYNC_EVERYSEC || j_written == j_synced) return -1;
+    }
+
     reap();
 
     if (j_policy == JOURNAL_FSYNC_ALWAYS) {
@@ -394,8 +398,9 @@ int journal_before_sleep(void) {
     if (j_write_error && now - last_error_retry < 100) return 100;
     last_error_retry = now;
 
-    start_write_if_idle();
-    io_uring_submit(&j_ring);
+    if (start_write_if_idle() != NULL) {
+        io_uring_submit(&j_ring);
+    }
     while (j_write_inflight) reap_wait();
 
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && !j_fsync_inflight &&
