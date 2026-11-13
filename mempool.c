@@ -215,8 +215,9 @@ void pool_destroy(void) {
 }
 
 void pool_shrink(void) {
-    /* 将线程本地缓存刷回全局链表，并对空闲大块做 MADV_DONTNEED 释放物理页但保留内存池虚拟地址空间 */
     if (!g_pool_initialized) return;
+
+    /* 1. 将线程本地缓存全部归还到全局链表 */
     if (thread_cache) {
         for (int idx = 0; idx < (int)NUM_CLASSES; ++idx) {
             tlc_bucket *bucket = &thread_cache->buckets[idx];
@@ -229,8 +230,61 @@ void pool_shrink(void) {
             pthread_mutex_unlock(&g_classes[idx].lock);
         }
     }
-}
 
+    /* 2. 若上层已释放全部业务数据，将动态扩容的 Chunk 统一 munmap 归还操作系统，物理内存 (RSS) 真实回落 */
+    size_t active = __atomic_load_n(&g_pool_used_bytes, __ATOMIC_RELAXED);
+    if (active == 0) {
+        for (int i = 0; i < (int)NUM_CLASSES; ++i) {
+            pthread_mutex_lock(&g_classes[i].lock);
+            chunk *c = g_classes[i].chunks;
+            if (c && c->next) {
+                /* 找到最底部的初始 chunk (base) */
+                chunk *base = c;
+                while (base->next) base = base->next;
+
+                chunk *curr = g_classes[i].chunks;
+                while (curr != base) {
+                    chunk *next = curr->next;
+                    __atomic_sub_fetch(&g_pool_capacity_bytes, curr->bytes, __ATOMIC_RELAXED);
+                    g_classes[i].total_bytes -= curr->bytes;
+                    if (curr->use_mmap) munmap(curr->mem, curr->bytes);
+                    else sys_raw_free(curr->mem);
+                    sys_raw_free(curr);
+                    curr = next;
+                }
+                base->next = NULL;
+                g_classes[i].chunks = base;
+            }
+
+            if (g_classes[i].chunks) {
+                chunk *b = g_classes[i].chunks;
+                size_t bs = g_classes[i].block_size;
+                g_classes[i].global_free = NULL;
+                for (size_t k = 0; k < b->blocks; ++k) {
+                    free_node *node = (free_node *)((char *)b->mem + k * bs);
+                    node->next = g_classes[i].global_free;
+                    g_classes[i].global_free = node;
+                }
+                if (b->use_mmap) {
+                    madvise(b->mem, b->bytes, MADV_DONTNEED);
+                }
+            }
+            pthread_mutex_unlock(&g_classes[i].lock);
+        }
+
+        pthread_mutex_lock(&g_large_lock);
+        large_node *L = g_large_list;
+        while (L) {
+            large_node *t = L;
+            L = L->next;
+            __atomic_sub_fetch(&g_pool_capacity_bytes, t->size, __ATOMIC_RELAXED);
+            munmap(t->ptr, t->size);
+            sys_raw_free(t);
+        }
+        g_large_list = NULL;
+        pthread_mutex_unlock(&g_large_lock);
+    }
+}
 static void register_large(void *p, size_t n) {
     if (!p) return;
     large_node *ln = (large_node *)sys_raw_malloc(sizeof(large_node));

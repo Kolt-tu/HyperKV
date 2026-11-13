@@ -1134,6 +1134,10 @@ static void handle_exit_signal(int signum) {
 
 void kvs_flush_all(void) {
     dest_kvengine();
+    if (kvs_mem_get_mode() == KVS_ALLOC_MEMPOOL) {
+        pool_destroy();
+        pool_init(4 * 1024 * 1024);
+    }
     init_kvengine();
 }
 
