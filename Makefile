@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -O2 -Wall -g
+CFLAGS = -O3 -Wall -g
 TARGET = kvstore
 TESTCASE = Testcase
 EBPF_TARGET = ebpf_sync
@@ -24,7 +24,7 @@ all: submodule/libntyco.a $(TARGET) $(TESTCASE) $(EBPF_TARGET)
 
 submodule/libntyco.a:
 	@if [ ! -f submodule/core/nty_coroutine.c ]; then 		echo "Initializing git submodule NtyCo..."; 		git submodule update --init --recursive; 	fi
-	$(MAKE) -C submodule/core OBJS_DIR=. FLAG="-I. -lpthread -O2 -fPIC"
+	$(MAKE) -C submodule/core OBJS_DIR=. FLAG="-I. -lpthread -O3 -fPIC"
 	ar rcs submodule/libntyco.a submodule/core/*.o
 
 $(TARGET): $(SRCS) submodule/libntyco.a
