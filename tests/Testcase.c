@@ -308,7 +308,7 @@ static void unified_test_write(kvs_cli_t *c, int count, int start_idx, int auto_
     }
     char title[64];
     snprintf(title, sizeof(title), "批量写入 (起始: %d)", start_idx);
-    run_bulk_write_op(c, title, "HSET", "kvs_10w_key", "kvs_10w_val", start_idx, count, "+OK\r\n");
+    run_bulk_write_op(c, title, "SET", "kvs_10w_key", "kvs_10w_val", start_idx, count, "+OK\r\n");
 }
 
 static void unified_test_verify(kvs_cli_t *c, int count, int start_idx) {
@@ -320,7 +320,7 @@ static void unified_test_verify(kvs_cli_t *c, int count, int start_idx) {
     }
     char title[64];
     snprintf(title, sizeof(title), "读取校验 (起始: %d)", start_idx);
-    run_bulk_get_verify(c, title, "HGET", "kvs_10w_key", "kvs_10w_val", start_idx, count);
+    run_bulk_get_verify(c, title, "GET", "kvs_10w_key", "kvs_10w_val", start_idx, count);
 }
 
 /* ---------------- 存储引擎万级独立功能测试 (SET/GET/MOD/EXIST/DEL) ---------------- */
@@ -603,7 +603,7 @@ static void run_save_freq_bench(kvs_cli_t *c, int interval, int total) {
                 int kl = snprintf(k, sizeof(k), "save_key_%07d", idx);
                 int vl = snprintf(v, sizeof(v), "save_val_%07d", idx);
                 pos += (size_t)snprintf(sbuf + pos, sbuf_cap - pos,
-                                        "*3\r\n$4\r\nHSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+                                        "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
                                         kl, k, vl, v);
             }
             send_all(c->fd, sbuf, pos);

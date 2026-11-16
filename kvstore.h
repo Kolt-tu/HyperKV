@@ -92,6 +92,7 @@ typedef struct kvs_array_s {
     kvs_array_item_t *table;
     int idx;
     int total;
+    int capacity;
 } kvs_array_t;
 
 int   kvs_array_create(kvs_array_t *elm);

@@ -2,19 +2,19 @@
 #include <stdint.h>
 
 /*
- * Array 存储引擎（带内部 O(1) 开放寻址哈希加速索引）
- * 数据仍然连续存储在 elm->table[0 .. elm->total - 1] 中，
- * 同时通过内部哈希索引表与空闲槽位栈将 10w 级 SET/GET/MOD/DEL/EXIST 从 O(n) 提升至 O(1)。
+ * Array 存储引擎（带内部 O(1) 开放寻址哈希加速索引 + 动态倍增扩容）
+ * 数据连续存储在 elm->table[0 .. elm->total - 1] 中，
+ * 初始容量为 KVS_ARRAY_SIZE (262144)，写满时自动按 2 倍动态扩容并重建索引，突破容量限制。
  */
 
-#define ARRAY_IDX_CAP   524288  /* 2^19，大于 2 * KVS_ARRAY_SIZE (262144)，负载因子 < 0.5 */
-#define ARRAY_IDX_MASK  (ARRAY_IDX_CAP - 1)
 #define IDX_EMPTY       (-1)
 #define IDX_DELETED     (-2)
 
-static int *g_array_hash_idx = NULL;
-static int *g_array_free_stk = NULL;
-static int  g_array_free_top = 0;
+static int     *g_array_hash_idx = NULL;
+static size_t   g_array_idx_cap  = 0;
+static uint32_t g_array_idx_mask = 0;
+static int     *g_array_free_stk = NULL;
+static int      g_array_free_top = 0;
 
 static inline uint32_t array_fnv1a(const char *key) {
     uint32_t h = 2166136261u;
@@ -26,11 +26,11 @@ static inline uint32_t array_fnv1a(const char *key) {
 }
 
 static int array_find_slot(kvs_array_t *elm, const char *key, int *out_bucket) {
-    if (!g_array_hash_idx || !elm->table) return -1;
+    if (!g_array_hash_idx || !elm->table || g_array_idx_cap == 0) return -1;
     uint32_t h = array_fnv1a(key);
     int first_del = -1;
-    for (uint32_t step = 0; step < ARRAY_IDX_CAP; step++) {
-        int b = (int)((h + step) & ARRAY_IDX_MASK);
+    for (size_t step = 0; step < g_array_idx_cap; step++) {
+        int b = (int)((h + step) & g_array_idx_mask);
         int slot = g_array_hash_idx[b];
         if (slot == IDX_EMPTY) {
             if (out_bucket) *out_bucket = (first_del >= 0) ? first_del : b;
@@ -49,17 +49,105 @@ static int array_find_slot(kvs_array_t *elm, const char *key, int *out_bucket) {
     return -1;
 }
 
+/* 当 table 写满时按 2 倍扩容，同时扩容空闲槽位栈并重建 2x 负载哈希索引 */
+static int array_expand(kvs_array_t *elm) {
+    int old_cap = elm->capacity > 0 ? elm->capacity : KVS_ARRAY_SIZE;
+    if (old_cap > (1 << 28)) return -1;
+    int new_cap = old_cap * 2;
+    size_t new_idx_cap = (size_t)new_cap * 2;
+
+    kvs_array_item_t *new_table = (kvs_array_item_t *)kvs_malloc((size_t)new_cap * sizeof(kvs_array_item_t));
+    if (!new_table) return -1;
+    memcpy(new_table, elm->table, (size_t)elm->total * sizeof(kvs_array_item_t));
+    memset(new_table + elm->total, 0, (size_t)(new_cap - elm->total) * sizeof(kvs_array_item_t));
+
+    int *new_stk = (int *)realloc(g_array_free_stk, (size_t)new_cap * sizeof(int));
+    if (!new_stk) {
+        kvs_free(new_table);
+        return -1;
+    }
+    g_array_free_stk = new_stk;
+
+    int *new_idx = (int *)malloc(new_idx_cap * sizeof(int));
+    if (!new_idx) {
+        kvs_free(new_table);
+        return -1;
+    }
+    memset(new_idx, 0xFF, new_idx_cap * sizeof(int));
+
+    uint32_t new_mask = (uint32_t)(new_idx_cap - 1);
+    for (int i = 0; i < elm->total; i++) {
+        if (!new_table[i].key) continue;
+        uint32_t h = array_fnv1a(new_table[i].key);
+        for (size_t step = 0; step < new_idx_cap; step++) {
+            int b = (int)((h + step) & new_mask);
+            if (new_idx[b] == IDX_EMPTY) {
+                new_idx[b] = i;
+                break;
+            }
+        }
+    }
+
+    kvs_free(elm->table);
+    elm->table = new_table;
+    elm->capacity = new_cap;
+
+    free(g_array_hash_idx);
+    g_array_hash_idx = new_idx;
+    g_array_idx_cap = new_idx_cap;
+    g_array_idx_mask = new_mask;
+    return 0;
+}
+
+static int array_insert_new_slot(kvs_array_t *elm, const char *key, const char *value, size_t vlen, int bucket) {
+    int target_slot = -1;
+    if (g_array_free_top > 0) {
+        target_slot = g_array_free_stk[--g_array_free_top];
+    } else {
+        int cap = elm->capacity > 0 ? elm->capacity : KVS_ARRAY_SIZE;
+        if (elm->total >= cap) {
+            if (array_expand(elm) != 0) return -1;
+            /* 扩容后哈希表重建，需重新计算新表的落位 bucket */
+            bucket = -1;
+            array_find_slot(elm, key, &bucket);
+        }
+        target_slot = elm->total++;
+    }
+
+    size_t klen = strlen(key);
+    char *kcopy = (char *)kvs_malloc(klen + 1);
+    if (kcopy == NULL) return -2;
+    memcpy(kcopy, key, klen + 1);
+
+    char *kvalue = (char *)kvs_malloc(vlen + 1);
+    if (kvalue == NULL) {
+        kvs_free(kcopy);
+        return -2;
+    }
+    memcpy(kvalue, value, vlen + 1);
+
+    elm->table[target_slot].key = kcopy;
+    elm->table[target_slot].value = kvalue;
+    if (bucket >= 0) {
+        g_array_hash_idx[bucket] = target_slot;
+    }
+    return 0;
+}
+
 int kvs_array_create(kvs_array_t *elm) {
     if (!elm) return -1;
     if (elm->table) {
         return -1;
     }
-    elm->table = (kvs_array_item_t *)kvs_malloc(KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
-    if (!elm->table) return -1;
-    memset(elm->table, 0, KVS_ARRAY_SIZE * sizeof(kvs_array_item_t));
+    int init_cap = KVS_ARRAY_SIZE;
+    size_t init_idx_cap = (size_t)init_cap * 2;
 
-    g_array_hash_idx = (int *)malloc(ARRAY_IDX_CAP * sizeof(int));
-    g_array_free_stk = (int *)malloc(KVS_ARRAY_SIZE * sizeof(int));
+    elm->table = (kvs_array_item_t *)kvs_malloc((size_t)init_cap * sizeof(kvs_array_item_t));
+    if (!elm->table) return -1;
+    memset(elm->table, 0, (size_t)init_cap * sizeof(kvs_array_item_t));
+
+    g_array_hash_idx = (int *)malloc(init_idx_cap * sizeof(int));
+    g_array_free_stk = (int *)malloc((size_t)init_cap * sizeof(int));
     if (!g_array_hash_idx || !g_array_free_stk) {
         free(g_array_hash_idx);
         free(g_array_free_stk);
@@ -69,9 +157,12 @@ int kvs_array_create(kvs_array_t *elm) {
         elm->table = NULL;
         return -1;
     }
-    memset(g_array_hash_idx, 0xFF, ARRAY_IDX_CAP * sizeof(int));
+    memset(g_array_hash_idx, 0xFF, init_idx_cap * sizeof(int));
+    g_array_idx_cap = init_idx_cap;
+    g_array_idx_mask = (uint32_t)(init_idx_cap - 1);
     g_array_free_top = 0;
 
+    elm->capacity = init_cap;
     elm->idx = 0;
     elm->total = 0;
     return 0;
@@ -101,7 +192,10 @@ int kvs_array_destroy(kvs_array_t *elm) {
         free(g_array_free_stk);
         g_array_free_stk = NULL;
     }
+    g_array_idx_cap = 0;
+    g_array_idx_mask = 0;
     g_array_free_top = 0;
+    elm->capacity = 0;
     elm->total = 0;
     elm->idx = 0;
     return 0;
@@ -114,34 +208,7 @@ int kvs_array_set(kvs_array_t *elm, char *key, char *value) {
     int exist_slot = array_find_slot(elm, key, &bucket);
     if (exist_slot >= 0) return 1;
 
-    int target_slot = -1;
-    if (g_array_free_top > 0) {
-        target_slot = g_array_free_stk[--g_array_free_top];
-    } else {
-        if (elm->total >= KVS_ARRAY_SIZE) return -1;
-        target_slot = elm->total++;
-    }
-
-    size_t klen = strlen(key);
-    size_t vlen = strlen(value);
-
-    char *kcopy = (char *)kvs_malloc(klen + 1);
-    if (kcopy == NULL) return -2;
-    memcpy(kcopy, key, klen + 1);
-
-    char *kvalue = (char *)kvs_malloc(vlen + 1);
-    if (kvalue == NULL) {
-        kvs_free(kcopy);
-        return -2;
-    }
-    memcpy(kvalue, value, vlen + 1);
-
-    elm->table[target_slot].key = kcopy;
-    elm->table[target_slot].value = kvalue;
-    if (bucket >= 0) {
-        g_array_hash_idx[bucket] = target_slot;
-    }
-    return 0;
+    return array_insert_new_slot(elm, key, value, strlen(value), bucket);
 }
 
 char *kvs_array_get(kvs_array_t *elm, char *key) {
@@ -214,30 +281,5 @@ int kvs_array_upsert(kvs_array_t *elm, char *key, char *value) {
         return 0;
     }
 
-    int target_slot = -1;
-    if (g_array_free_top > 0) {
-        target_slot = g_array_free_stk[--g_array_free_top];
-    } else {
-        if (elm->total >= KVS_ARRAY_SIZE) return -1;
-        target_slot = elm->total++;
-    }
-
-    size_t klen = strlen(key);
-    char *kcopy = (char *)kvs_malloc(klen + 1);
-    if (kcopy == NULL) return -2;
-    memcpy(kcopy, key, klen + 1);
-
-    char *kvalue = (char *)kvs_malloc(vlen + 1);
-    if (kvalue == NULL) {
-        kvs_free(kcopy);
-        return -2;
-    }
-    memcpy(kvalue, value, vlen + 1);
-
-    elm->table[target_slot].key = kcopy;
-    elm->table[target_slot].value = kvalue;
-    if (bucket >= 0) {
-        g_array_hash_idx[bucket] = target_slot;
-    }
-    return 0;
+    return array_insert_new_slot(elm, key, value, vlen, bucket);
 }
