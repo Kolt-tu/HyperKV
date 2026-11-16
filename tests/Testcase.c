@@ -3,7 +3,11 @@
  * 编译：make Testcase  或  gcc -O2 -Wall -o Testcase tests/Testcase.c -lpthread
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
