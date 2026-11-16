@@ -20,7 +20,7 @@
 #define TIME_SUB_US(tv1, tv2) ((long long)((tv1).tv_sec - (tv2).tv_sec) * 1000000LL + ((tv1).tv_usec - (tv2).tv_usec))
 
 static int g_fail = 0;
-static int g_pipe_window = 64;
+static int g_pipe_window = 1;
 
 /* ---------------- 统一测试指标精简打印 ---------------- */
 
@@ -199,7 +199,7 @@ static long long cli_get_dbsize(kvs_cli_t *c) {
 static int run_bulk_write_op(kvs_cli_t *c, const char *case_title, const char *cmd_op,
                              const char *key_prefix, const char *val_prefix,
                              int start_idx, int count, const char *expect_status) {
-    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    int win = g_pipe_window > 0 ? g_pipe_window : 1;
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     char line[256];
@@ -248,7 +248,7 @@ static int run_bulk_write_op(kvs_cli_t *c, const char *case_title, const char *c
 static int run_bulk_get_verify(kvs_cli_t *c, const char *case_title, const char *get_op,
                                const char *key_prefix, const char *val_prefix,
                                int start_idx, int count) {
-    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    int win = g_pipe_window > 0 ? g_pipe_window : 1;
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     int match_cnt = 0;
@@ -538,13 +538,16 @@ static void demo_memory_for_engine(kvs_cli_t *c, const char *eng_name, const cha
 }
 
 static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
+    int saved_win = g_pipe_window;
+    if (saved_win < 64) g_pipe_window = 64;
     demo_memory_for_engine(c, "rbtree", "RSET", count);
     demo_memory_for_engine(c, "hash",   "HSET", count);
+    g_pipe_window = saved_win;
 }
 
 static void run_echo_bench(kvs_cli_t *c, int count) {
     if (count <= 0) count = 10000;
-    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    int win = g_pipe_window > 0 ? g_pipe_window : 1;
     size_t sbuf_cap = (size_t)win * 64 + 256;
     char *sbuf = (char *)malloc(sbuf_cap);
     int ok_cnt = 0;
@@ -580,7 +583,7 @@ static void run_echo_bench(kvs_cli_t *c, int count) {
 static void run_save_freq_bench(kvs_cli_t *c, int interval, int total) {
     if (interval <= 0) interval = 10000;
     if (total <= 0) total = interval;
-    int win = g_pipe_window > 0 ? g_pipe_window : 64;
+    int win = g_pipe_window > 0 ? g_pipe_window : 1;
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     char line[256];
