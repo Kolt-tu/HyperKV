@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
@@ -300,13 +301,16 @@ int main(int argc, char *argv[]) {
     }
     printf("\033[1;32m[eBPF Kernel] Bytecode verified & loaded successfully into kernel (bpf_fd=%d)\033[0m\n", bpf_fd);
 
-    // 2. 创建 AF_PACKET 原始套接字
+    // 2. 创建 AF_PACKET 原始套接字并调大内核接收缓冲（防止突发写流量溢出丢包）
     int raw_sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
     if (raw_sock < 0) {
         perror("[FATAL] socket(AF_PACKET)");
         close(bpf_fd);
         return 1;
     }
+    int rcvbuf = 16 * 1024 * 1024;
+    setsockopt(raw_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    fcntl(raw_sock, F_SETFL, fcntl(raw_sock, F_GETFL, 0) | O_NONBLOCK);
 
     // 3. 绑定到指定网络接口（any/all 表示同时监听 ens33 与 lo）
     if (strcasecmp(iface, "any") == 0 || strcasecmp(iface, "all") == 0) {
@@ -358,6 +362,9 @@ int main(int argc, char *argv[]) {
     printf("\033[1;37m[READY] Listening for Master write traffic and sync state in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
 
     unsigned char buffer[BUFFER_SIZE];
+    char out_batch[65536];
+    size_t out_len = 0;
+
     while (g_running) {
         fd_set rset;
         FD_ZERO(&rset);
@@ -366,84 +373,111 @@ int main(int argc, char *argv[]) {
         int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
         if (nready <= 0) continue;
 
-        struct sockaddr_ll from;
-        socklen_t fromlen = sizeof(from);
-        ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &fromlen);
-        if (n <= 0) continue;
-        if (fromlen >= (socklen_t)sizeof(from) && from.sll_pkttype == PACKET_OUTGOING) continue;
-
-        if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
-        struct iphdr *iph = (struct iphdr *)(buffer + 14);
-        if (iph->protocol != IPPROTO_TCP) continue;
-
-        int ip_len = iph->ihl * 4;
-        if (n < 14 + ip_len + (ssize_t)sizeof(struct tcphdr)) continue;
-
-        struct tcphdr *tcph = (struct tcphdr *)(buffer + 14 + ip_len);
-        int tcp_len = tcph->doff * 4;
-        int payload_offset = 14 + ip_len + tcp_len;
-        int payload_len = n - payload_offset;
-
-        if (payload_len <= 0) continue;
-        g_stat_intercepted++;
-
-        const char *payload = (const char *)(buffer + payload_offset);
-
-        // 时间戳
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        struct tm *tm_info = localtime(&now.tv_sec);
-        char time_str[32];
-        strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
-
-        // 探测点 A：探测到 SYNC 指令（已有数据全量同步开始）
-        if (is_sync_start(payload, payload_len)) {
-            g_is_syncing = 1;
-            printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
-                   time_str, now.tv_usec);
-            printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
-            continue;
-        }
-
-        // 探测点 B：探测到 sync finished 指令（已有数据全量同步结束）
-        if (is_sync_finished(payload, payload_len)) {
-            g_is_syncing = 0;
-            printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
-                   time_str, now.tv_usec);
-            if (g_sync_buf_len > 0) {
-                printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
-                       g_sync_buf_len, slave_ip, slave_port);
-                if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                if (slave_fd >= 0) {
-                    ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
-                    printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
-                }
-                g_sync_buf_len = 0;
-            } else {
-                printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
+        /* 一次性非阻塞排空内核缓冲区里积压的所有包，避免阻塞丢包 */
+        while (g_running) {
+            struct sockaddr_ll from;
+            socklen_t fromlen = sizeof(from);
+            ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &fromlen);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break; /* EAGAIN / EWOULDBLOCK */
             }
-            continue;
-        }
+            if (n == 0) continue;
+            if (fromlen >= (socklen_t)sizeof(from) && from.sll_pkttype == PACKET_OUTGOING) continue;
 
-        // 探测点 C：拦截写操作（SET / DEL / HSET 等）
-        if (is_write_command(payload, payload_len)) {
-            // 特殊情况分支：全量同步期间的新写数据 -> 缓冲
-            if (g_is_syncing) {
-                g_stat_buffered++;
-                sync_buf_append(payload, payload_len);
-            } else {
-                // 正常情况分支：直接实时静默转发给从机（退出时统一打印统计）
-                g_stat_replicated++;
-                g_stat_bytes += payload_len;
-                if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                if (slave_fd >= 0) {
-                    ssize_t sent = send(slave_fd, payload, payload_len, MSG_NOSIGNAL);
-                    if (sent < 0) {
-                        close(slave_fd);
-                        slave_fd = -1;
+            if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
+            struct iphdr *iph = (struct iphdr *)(buffer + 14);
+            if (iph->protocol != IPPROTO_TCP) continue;
+
+            int ip_len = iph->ihl * 4;
+            if (n < 14 + ip_len + (ssize_t)sizeof(struct tcphdr)) continue;
+
+            struct tcphdr *tcph = (struct tcphdr *)(buffer + 14 + ip_len);
+            int tcp_len = tcph->doff * 4;
+            int payload_offset = 14 + ip_len + tcp_len;
+            int payload_len = (int)n - payload_offset;
+
+            if (payload_len <= 0) continue;
+            g_stat_intercepted++;
+
+            const char *payload = (const char *)(buffer + payload_offset);
+
+            // 探测点 A：探测到 SYNC 指令
+            if (is_sync_start(payload, payload_len)) {
+                struct timeval now;
+                gettimeofday(&now, NULL);
+                struct tm *tm_info = localtime(&now.tv_sec);
+                char time_str[32];
+                strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+                g_is_syncing = 1;
+                printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
+                       time_str, now.tv_usec);
+                printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
+                continue;
+            }
+
+            // 探测点 B：探测到 sync finished 指令
+            if (is_sync_finished(payload, payload_len)) {
+                struct timeval now;
+                gettimeofday(&now, NULL);
+                struct tm *tm_info = localtime(&now.tv_sec);
+                char time_str[32];
+                strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+                g_is_syncing = 0;
+                printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
+                       time_str, now.tv_usec);
+                if (g_sync_buf_len > 0) {
+                    printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
+                           g_sync_buf_len, slave_ip, slave_port);
+                    if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                    if (slave_fd >= 0) {
+                        ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
+                        printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
+                    }
+                    g_sync_buf_len = 0;
+                } else {
+                    printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
+                }
+                continue;
+            }
+
+            // 探测点 C：拦截写操作（SET / DEL / HSET 等）
+            if (is_write_command(payload, payload_len)) {
+                if (g_is_syncing) {
+                    g_stat_buffered++;
+                    sync_buf_append(payload, payload_len);
+                } else {
+                    g_stat_replicated++;
+                    g_stat_bytes += (unsigned long)payload_len;
+                    if (out_len + (size_t)payload_len > sizeof(out_batch)) {
+                        if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                        if (slave_fd >= 0 && out_len > 0) {
+                            ssize_t sent = send(slave_fd, out_batch, out_len, MSG_NOSIGNAL);
+                            if (sent < 0) { close(slave_fd); slave_fd = -1; }
+                        }
+                        out_len = 0;
+                    }
+                    if ((size_t)payload_len <= sizeof(out_batch)) {
+                        memcpy(out_batch + out_len, payload, (size_t)payload_len);
+                        out_len += (size_t)payload_len;
+                    } else {
+                        if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                        if (slave_fd >= 0) {
+                            ssize_t sent = send(slave_fd, payload, (size_t)payload_len, MSG_NOSIGNAL);
+                            if (sent < 0) { close(slave_fd); slave_fd = -1; }
+                        }
                     }
                 }
             }
+        }
+
+        if (out_len > 0) {
+            if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+            if (slave_fd >= 0) {
+                ssize_t sent = send(slave_fd, out_batch, out_len, MSG_NOSIGNAL);
+                if (sent < 0) { close(slave_fd); slave_fd = -1; }
+            }
+            out_len = 0;
         }
     }
 
@@ -462,6 +496,11 @@ int main(int argc, char *argv[]) {
     printf(" * Total Packets Intercepted : %lu\n", g_stat_intercepted);
     printf(" * Write Commands Replicated : %lu\n", g_stat_replicated);
     printf(" * Writes Buffered in Sync   : %lu\n", g_stat_buffered);
+    struct tpacket_stats kstats;
+    socklen_t klen = sizeof(kstats);
+    if (getsockopt(raw_sock, SOL_PACKET, PACKET_STATISTICS, &kstats, &klen) == 0) {
+        printf(" * Kernel Captured / Drops   : %u / %u packets\n", kstats.tp_packets, kstats.tp_drops);
+    }
     printf(" * Total Payload Bytes       : %lu bytes\n", g_stat_bytes);
     printf("\033[1;36m================================================================================\033[0m\n");
 
