@@ -1258,15 +1258,6 @@ static void usage(const char *prog) {
     printf("  %s <port> <mode>        兼容旧用法，mode: 0->snapshot 1->journal\n", prog);
 }
 
-static void kvs_bind_cpu(int cpu_id) {
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 2) return;
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(cpu_id % (int)ncpu, &cpuset);
-    sched_setaffinity(0, sizeof(cpuset), &cpuset);
-}
-
 int main(int argc, char *argv[]) {
     config_set_default();
 
@@ -1317,8 +1308,6 @@ int main(int argc, char *argv[]) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-
-    kvs_bind_cpu(0);
 
     if (g_config.network == KVS_NET_REACTOR) {
         reactor_main(g_config.bind, g_config.port, kvs_protocol);

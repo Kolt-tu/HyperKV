@@ -302,18 +302,8 @@ static void master_accept(void) {
     }
 }
 
-static void repl_bind_bg_cpu(void) {
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 2) return;
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(0, &cpuset);
-    sched_setaffinity(0, sizeof(cpuset), &cpuset);
-}
-
 static void *master_thread(void *arg) {
     (void)arg;
-    repl_bind_bg_cpu();
     struct epoll_event evs[64];
     while (1) {
         int n = epoll_wait(g_repl_epfd, evs, 64, -1);
@@ -408,7 +398,6 @@ static int connect_master(void) {
 
 static void *slave_thread(void *arg) {
     (void)arg;
-    repl_bind_bg_cpu();
     tl_repl_apply = 1;               // 本线程执行的写命令来自主机
     size_t cap = 1024 * 1024, len = 0;
     char *buf = malloc(cap);
