@@ -3,11 +3,7 @@
  * 编译：make Testcase  或  gcc -O2 -Wall -o Testcase tests/Testcase.c -lpthread
  */
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include <stdio.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -25,9 +21,6 @@
 
 static int g_fail = 0;
 static int g_pipe_window = 1;
-static int g_threads = 50;
-static char g_target_ip[64] = {0};
-static unsigned short g_target_port = 0;
 
 /* ---------------- 统一测试指标精简打印 ---------------- */
 
@@ -201,147 +194,12 @@ static long long cli_get_dbsize(kvs_cli_t *c) {
     return cnt;
 }
 
-/* ---------------- 多线程并发 1-by-1 压测辅助 ---------------- */
-
-typedef enum {
-    WORK_WRITE = 0,
-    WORK_VERIFY = 1,
-    WORK_ECHO = 2
-} work_kind_t;
-
-typedef struct {
-    work_kind_t       kind;
-    kvs_cli_t        *cli;
-    pthread_barrier_t *barrier;
-    const char       *cmd_op;
-    const char       *key_prefix;
-    const char       *val_prefix;
-    const char       *expect_status;
-    int               start_idx;
-    int               count;
-    int               ok_cnt;
-} mt_worker_arg_t;
-
-static void *mt_worker_fn(void *arg) {
-    mt_worker_arg_t *w = (mt_worker_arg_t *)arg;
-    char req[256], line[256], k[64], v[64], expect_v[64];
-    int ok = 0;
-
-    pthread_barrier_wait(w->barrier);
-
-    if (w->kind == WORK_ECHO) {
-        for (int i = 0; i < w->count; i++) {
-            send_all(w->cli->fd, "*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n", 25);
-            long rlen = 0;
-            char *r = cli_recv_reply(w->cli, &rlen);
-            if (r && rlen == 5 && memcmp(r, "hello", 5) == 0) ok++;
-            free(r);
-        }
-    } else if (w->kind == WORK_WRITE) {
-        size_t cmd_len = strlen(w->cmd_op);
-        for (int i = 0; i < w->count; i++) {
-            int idx = w->start_idx + i;
-            int kl = snprintf(k, sizeof(k), "%s_%06d", w->key_prefix, idx);
-            int n;
-            if (w->val_prefix) {
-                int vl = snprintf(v, sizeof(v), "%s_%06d", w->val_prefix, idx);
-                n = snprintf(req, sizeof(req),
-                             "*3\r\n$%zu\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
-                             cmd_len, w->cmd_op, kl, k, vl, v);
-            } else {
-                n = snprintf(req, sizeof(req),
-                             "*2\r\n$%zu\r\n%s\r\n$%d\r\n%s\r\n",
-                             cmd_len, w->cmd_op, kl, k);
-            }
-            send_all(w->cli->fd, req, (size_t)n);
-            cli_read_line(w->cli, line, sizeof(line));
-            if (strcmp(line, w->expect_status) == 0) ok++;
-        }
-    } else {
-        size_t cmd_len = strlen(w->cmd_op);
-        for (int i = 0; i < w->count; i++) {
-            int idx = w->start_idx + i;
-            int kl = snprintf(k, sizeof(k), "%s_%06d", w->key_prefix, idx);
-            int n = snprintf(req, sizeof(req),
-                             "*2\r\n$%zu\r\n%s\r\n$%d\r\n%s\r\n",
-                             cmd_len, w->cmd_op, kl, k);
-            send_all(w->cli->fd, req, (size_t)n);
-            long rlen = 0;
-            char *r = cli_recv_reply(w->cli, &rlen);
-            if (w->val_prefix == NULL) {
-                if (r == NULL) ok++;
-            } else {
-                snprintf(expect_v, sizeof(expect_v), "%s_%06d", w->val_prefix, idx);
-                if (r && strcmp(r, expect_v) == 0) ok++;
-            }
-            free(r);
-        }
-    }
-
-    w->ok_cnt = ok;
-    return NULL;
-}
-
-static int run_mt_seq(work_kind_t kind, const char *cmd_op, const char *key_prefix,
-                      const char *val_prefix, int start_idx, int count,
-                      const char *expect_status, long long *out_us) {
-    int nth = (count < g_threads) ? count : g_threads;
-    if (nth < 1) nth = 1;
-    pthread_t *tids = (pthread_t *)calloc((size_t)nth, sizeof(pthread_t));
-    mt_worker_arg_t *args = (mt_worker_arg_t *)calloc((size_t)nth, sizeof(mt_worker_arg_t));
-    pthread_barrier_t barrier;
-    pthread_barrier_init(&barrier, NULL, (unsigned int)(nth + 1));
-
-    int base = count / nth;
-    int rem = count % nth;
-    int cur = start_idx;
-    for (int t = 0; t < nth; t++) {
-        int cnt = base + (t < rem ? 1 : 0);
-        args[t].kind = kind;
-        args[t].cli = cli_connect(g_target_ip, g_target_port);
-        args[t].barrier = &barrier;
-        args[t].cmd_op = cmd_op;
-        args[t].key_prefix = key_prefix;
-        args[t].val_prefix = val_prefix;
-        args[t].expect_status = expect_status;
-        args[t].start_idx = cur;
-        args[t].count = cnt;
-        cur += cnt;
-        pthread_create(&tids[t], NULL, mt_worker_fn, &args[t]);
-    }
-
-    pthread_barrier_wait(&barrier);
-    struct timeval t0, t1;
-    gettimeofday(&t0, NULL);
-
-    int total_ok = 0;
-    for (int t = 0; t < nth; t++) {
-        pthread_join(tids[t], NULL);
-        total_ok += args[t].ok_cnt;
-        cli_close(args[t].cli);
-    }
-    gettimeofday(&t1, NULL);
-    pthread_barrier_destroy(&barrier);
-    free(tids);
-    free(args);
-    *out_us = TIME_SUB_US(t1, t0);
-    return total_ok;
-}
-
 /* ---------------- 核心高效批量读写与校验 ---------------- */
 
 static int run_bulk_write_op(kvs_cli_t *c, const char *case_title, const char *cmd_op,
                              const char *key_prefix, const char *val_prefix,
                              int start_idx, int count, const char *expect_status) {
     int win = g_pipe_window > 0 ? g_pipe_window : 1;
-    if (win == 1 && g_threads > 1 && count >= 100 && g_target_port > 0) {
-        long long us = 0;
-        int ok_cnt = run_mt_seq(WORK_WRITE, cmd_op, key_prefix, val_prefix, start_idx, count, expect_status, &us);
-        char detail[128];
-        snprintf(detail, sizeof(detail), "成功: %d/%d", ok_cnt, count);
-        print_metrics(case_title, count, us, ok_cnt == count, detail);
-        return (ok_cnt == count) ? 0 : -1;
-    }
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     char line[256];
@@ -391,15 +249,6 @@ static int run_bulk_get_verify(kvs_cli_t *c, const char *case_title, const char 
                                const char *key_prefix, const char *val_prefix,
                                int start_idx, int count) {
     int win = g_pipe_window > 0 ? g_pipe_window : 1;
-    if (win == 1 && g_threads > 1 && count >= 100 && g_target_port > 0) {
-        long long us = 0;
-        int match_cnt = run_mt_seq(WORK_VERIFY, get_op, key_prefix, val_prefix, start_idx, count, NULL, &us);
-        char detail[128];
-        double pct = count > 0 ? (double)match_cnt * 100.0 / (double)count : 0.0;
-        snprintf(detail, sizeof(detail), "数据一致: %d/%d (%.1f%%)", match_cnt, count, pct);
-        print_metrics(case_title, count, us, match_cnt == count, detail);
-        return (match_cnt == count) ? 0 : -1;
-    }
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     int match_cnt = 0;
@@ -699,14 +548,6 @@ static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
 static void run_echo_bench(kvs_cli_t *c, int count) {
     if (count <= 0) count = 10000;
     int win = g_pipe_window > 0 ? g_pipe_window : 1;
-    if (win == 1 && g_threads > 1 && count >= 100 && g_target_port > 0) {
-        long long us = 0;
-        int ok_cnt = run_mt_seq(WORK_ECHO, "ECHO", NULL, NULL, 0, count, NULL, &us);
-        char detail[64];
-        snprintf(detail, sizeof(detail), "成功: %d/%d", ok_cnt, count);
-        print_metrics("ECHO 基准测试", count, us, ok_cnt == count, detail);
-        return;
-    }
     size_t sbuf_cap = (size_t)win * 64 + 256;
     char *sbuf = (char *)malloc(sbuf_cap);
     int ok_cnt = 0;
@@ -742,7 +583,7 @@ static void run_echo_bench(kvs_cli_t *c, int count) {
 static void run_save_freq_bench(kvs_cli_t *c, int interval, int total) {
     if (interval <= 0) interval = 10000;
     if (total <= 0) total = interval;
-    int win = g_pipe_window > 1 ? g_pipe_window : 64;
+    int win = g_pipe_window > 0 ? g_pipe_window : 1;
     size_t sbuf_cap = (size_t)win * 128 + 1024;
     char *sbuf = (char *)malloc(sbuf_cap);
     char line[256];
@@ -929,16 +770,9 @@ int main(int argc, char *argv[]) {
         g_pipe_window = atoi(getenv("KVS_PIPE_WINDOW"));
         if (g_pipe_window < 1) g_pipe_window = 1;
     }
-    if (getenv("KVS_THREADS")) {
-        g_threads = atoi(getenv("KVS_THREADS"));
-        if (g_threads < 1) g_threads = 1;
-        if (g_threads > 256) g_threads = 256;
-    }
 
     const char *ip   = argv[1];
     int         port = atoi(argv[2]);
-    snprintf(g_target_ip, sizeof(g_target_ip), "%s", ip);
-    g_target_port = (unsigned short)port;
     const char *mode = argv[3];
     int         custom_count = (argc >= 5) ? atoi(argv[4]) : 0;
     int         has_start = (argc >= 6);
