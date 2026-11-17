@@ -538,11 +538,8 @@ static void demo_memory_for_engine(kvs_cli_t *c, const char *eng_name, const cha
 }
 
 static void demo_memory_three_allocators(kvs_cli_t *c, int count) {
-    int saved_win = g_pipe_window;
-    if (saved_win < 64) g_pipe_window = 64;
     demo_memory_for_engine(c, "rbtree", "RSET", count);
     demo_memory_for_engine(c, "hash",   "HSET", count);
-    g_pipe_window = saved_win;
 }
 
 static void run_echo_bench(kvs_cli_t *c, int count) {
