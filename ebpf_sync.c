@@ -242,6 +242,41 @@ static void notify_master_ebpf(int port, int on) {
 }
 
 // 连接到从机并完成 EBPF 复制握手
+static int connect_to_slave(const char *ip, int port);
+
+static int send_all_retry(int *slave_fd, const char *slave_ip, int slave_port, const char *buf, size_t len) {
+    if (len == 0) return 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (*slave_fd < 0) *slave_fd = connect_to_slave(slave_ip, slave_port);
+        if (*slave_fd < 0) return -1;
+        /* 检测对端是否已提前关闭连接（如从机刚重启），避免 send 丢第一批 */
+        char probe;
+        ssize_t pk = recv(*slave_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (pk == 0 || (pk < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            close(*slave_fd);
+            *slave_fd = connect_to_slave(slave_ip, slave_port);
+            if (*slave_fd < 0) return -1;
+        }
+        size_t off = 0;
+        int failed = 0;
+        while (off < len) {
+            ssize_t n = send(*slave_fd, buf + off, len - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                close(*slave_fd);
+                *slave_fd = -1;
+                failed = 1;
+                break;
+            }
+        }
+        if (!failed) return 0;
+    }
+    return -1;
+}
+
 static int connect_to_slave(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -450,33 +485,21 @@ int main(int argc, char *argv[]) {
                     g_stat_replicated++;
                     g_stat_bytes += (unsigned long)payload_len;
                     if (out_len + (size_t)payload_len > sizeof(out_batch)) {
-                        if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                        if (slave_fd >= 0 && out_len > 0) {
-                            ssize_t sent = send(slave_fd, out_batch, out_len, MSG_NOSIGNAL);
-                            if (sent < 0) { close(slave_fd); slave_fd = -1; }
-                        }
+                        send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
                         out_len = 0;
                     }
                     if ((size_t)payload_len <= sizeof(out_batch)) {
                         memcpy(out_batch + out_len, payload, (size_t)payload_len);
                         out_len += (size_t)payload_len;
                     } else {
-                        if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                        if (slave_fd >= 0) {
-                            ssize_t sent = send(slave_fd, payload, (size_t)payload_len, MSG_NOSIGNAL);
-                            if (sent < 0) { close(slave_fd); slave_fd = -1; }
-                        }
+                        send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
                     }
                 }
             }
         }
 
         if (out_len > 0) {
-            if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-            if (slave_fd >= 0) {
-                ssize_t sent = send(slave_fd, out_batch, out_len, MSG_NOSIGNAL);
-                if (sent < 0) { close(slave_fd); slave_fd = -1; }
-            }
+            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
             out_len = 0;
         }
     }
