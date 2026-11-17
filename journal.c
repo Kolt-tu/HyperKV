@@ -398,10 +398,19 @@ int journal_before_sleep(void) {
     if (j_write_error && now - last_error_retry < 100) return 100;
     last_error_retry = now;
 
+    /* 背压保护：仅当积压缓冲超过 4MB 时才等待前一批 io_uring 写完成 */
+    if (j_write_inflight && j_active.len >= (4 * 1024 * 1024)) {
+        while (j_write_inflight) reap_wait();
+    }
+
     if (start_write_if_idle() != NULL) {
         io_uring_submit(&j_ring);
     }
-    while (j_write_inflight) reap_wait();
+    /* 顺手收割无需等待即可完成的 CQE，但不阻塞等待磁盘写完 */
+    reap();
+    if (!j_write_inflight && j_active.len > 0 && start_write_if_idle() != NULL) {
+        io_uring_submit(&j_ring);
+    }
 
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && !j_fsync_inflight &&
         j_written > j_synced && now - j_last_fsync_ms >= 1000) {
@@ -409,8 +418,8 @@ int journal_before_sleep(void) {
         io_uring_submit(&j_ring);
     }
 
-    if (j_write_error || j_active.len > 0) return 100;
-    if (j_fsync_inflight) return 1;
+    if (j_write_error) return 100;
+    if (j_write_inflight || j_fsync_inflight || j_active.len > 0) return 1;
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
         long long left = 1000 - (now - j_last_fsync_ms);
         return left > 0 ? (int)left : 0;

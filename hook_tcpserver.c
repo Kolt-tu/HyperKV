@@ -130,8 +130,12 @@ void server_reader(void *arg) {
             if (rlen > 0) memmove(rbuf, rbuf + consumed, rlen);
         }
 
-        if (g_config.persistence == KVS_PERSIST_JOURNAL || repl_has_slaves()) {
+        /* always 策略必须在回包前落盘；everysec/no 交给外层调度循环统一批量异步提交 */
+        if (g_config.persistence == KVS_PERSIST_JOURNAL &&
+            g_config.journal_fsync == JOURNAL_FSYNC_ALWAYS) {
             kvs_before_sleep();
+        } else if (repl_has_slaves()) {
+            repl_before_sleep();
         }
 
         if (wlen > 0) {
