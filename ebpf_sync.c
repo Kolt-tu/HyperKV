@@ -24,7 +24,7 @@
 #define DEFAULT_MASTER_PORT 2000
 #define DEFAULT_SLAVE_IP    "192.168.127.129"
 #define DEFAULT_SLAVE_PORT  2000
-#define DEFAULT_IFACE       "ens33"
+#define DEFAULT_IFACE       "any"
 #define BUFFER_SIZE         65536
 
 static volatile int g_running = 1;
@@ -149,11 +149,18 @@ static int is_write_command(const char *payload, int len) {
                         buf[i] = toupper((unsigned char)cmd_start[i]);
                         i++;
                     }
-                    if (strcmp(buf, "SET") == 0 || strcmp(buf, "DEL") == 0 ||
-                        strcmp(buf, "HSET") == 0 || strcmp(buf, "LPUSH") == 0 ||
+                    if (strcmp(buf, "SET") == 0 || strcmp(buf, "RSET") == 0 ||
+                        strcmp(buf, "HSET") == 0 || strcmp(buf, "SSET") == 0 ||
+                        strcmp(buf, "DEL") == 0 || strcmp(buf, "RDEL") == 0 ||
+                        strcmp(buf, "HDEL") == 0 || strcmp(buf, "SDEL") == 0 ||
+                        strcmp(buf, "MOD") == 0 || strcmp(buf, "RMOD") == 0 ||
+                        strcmp(buf, "HMOD") == 0 || strcmp(buf, "SMOD") == 0 ||
+                        strcmp(buf, "MSET") == 0 || strcmp(buf, "RMSET") == 0 ||
+                        strcmp(buf, "HMSET") == 0 || strcmp(buf, "SMSET") == 0 ||
+                        strcmp(buf, "FLUSHALL") == 0 || strcmp(buf, "LPUSH") == 0 ||
                         strcmp(buf, "RPUSH") == 0 || strcmp(buf, "SADD") == 0 ||
                         strcmp(buf, "ZADD") == 0 || strcmp(buf, "INCR") == 0 ||
-                        strcmp(buf, "DECR") == 0 || strcmp(buf, "MSET") == 0) {
+                        strcmp(buf, "DECR") == 0) {
                         return 1;
                     }
                 }
@@ -169,11 +176,18 @@ static int is_write_command(const char *payload, int len) {
     while (i < len && j < 15 && payload[i] != ' ' && payload[i] != '\r' && payload[i] != '\n') {
         cmd_upper[j++] = toupper((unsigned char)payload[i++]);
     }
-    if (strcmp(cmd_upper, "SET") == 0 || strcmp(cmd_upper, "DEL") == 0 ||
-        strcmp(cmd_upper, "HSET") == 0 || strcmp(cmd_upper, "LPUSH") == 0 ||
+    if (strcmp(cmd_upper, "SET") == 0 || strcmp(cmd_upper, "RSET") == 0 ||
+        strcmp(cmd_upper, "HSET") == 0 || strcmp(cmd_upper, "SSET") == 0 ||
+        strcmp(cmd_upper, "DEL") == 0 || strcmp(cmd_upper, "RDEL") == 0 ||
+        strcmp(cmd_upper, "HDEL") == 0 || strcmp(cmd_upper, "SDEL") == 0 ||
+        strcmp(cmd_upper, "MOD") == 0 || strcmp(cmd_upper, "RMOD") == 0 ||
+        strcmp(cmd_upper, "HMOD") == 0 || strcmp(cmd_upper, "SMOD") == 0 ||
+        strcmp(cmd_upper, "MSET") == 0 || strcmp(cmd_upper, "RMSET") == 0 ||
+        strcmp(cmd_upper, "HMSET") == 0 || strcmp(cmd_upper, "SMSET") == 0 ||
+        strcmp(cmd_upper, "FLUSHALL") == 0 || strcmp(cmd_upper, "LPUSH") == 0 ||
         strcmp(cmd_upper, "RPUSH") == 0 || strcmp(cmd_upper, "SADD") == 0 ||
         strcmp(cmd_upper, "ZADD") == 0 || strcmp(cmd_upper, "INCR") == 0 ||
-        strcmp(cmd_upper, "DECR") == 0 || strcmp(cmd_upper, "MSET") == 0) {
+        strcmp(cmd_upper, "DECR") == 0) {
         return 1;
     }
 
@@ -201,7 +215,32 @@ static int is_sync_finished(const char *payload, int len) {
 
 // 格式化输出指令预览
 
-// 连接到从机
+static int send_replconf_fd(int fd, int on) {
+    char cmd[64], ack[64];
+    int len = snprintf(cmd, sizeof(cmd), "*3\r\n$8\r\nREPLCONF\r\n$4\r\nEBPF\r\n$1\r\n%d\r\n", on ? 1 : 0);
+    if (send(fd, cmd, (size_t)len, MSG_NOSIGNAL) != len) return -1;
+    ssize_t r = recv(fd, ack, sizeof(ack) - 1, 0);
+    return (r > 0) ? 0 : -1;
+}
+
+static void notify_master_ebpf(int port, int on) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        send_replconf_fd(fd, on);
+    }
+    close(fd);
+}
+
+// 连接到从机并完成 EBPF 复制握手
 static int connect_to_slave(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -215,6 +254,8 @@ static int connect_to_slave(const char *ip, int port) {
         return -1;
     }
 
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -223,6 +264,7 @@ static int connect_to_slave(const char *ip, int port) {
         close(fd);
         return -1;
     }
+    send_replconf_fd(fd, 1);
     return fd;
 }
 
@@ -266,24 +308,28 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 3. 绑定到指定网络接口
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, iface, sizeof(ifr.ifr_name) - 1);
-    if (ioctl(raw_sock, SIOCGIFINDEX, &ifr) < 0) {
-        fprintf(stderr, "[WARN] ioctl(SIOCGIFINDEX) failed for %s, listening on all interfaces: %s\n",
-                iface, strerror(errno));
+    // 3. 绑定到指定网络接口（any/all 表示同时监听 ens33 与 lo）
+    if (strcasecmp(iface, "any") == 0 || strcasecmp(iface, "all") == 0) {
+        printf("\033[1;32m[eBPF Kernel] Attached socket filter to all interfaces (ens33 + lo)\033[0m\n");
     } else {
-        struct sockaddr_ll sll;
-        memset(&sll, 0, sizeof(sll));
-        sll.sll_family = AF_PACKET;
-        sll.sll_ifindex = ifr.ifr_ifindex;
-        sll.sll_protocol = htons(ETH_P_IP);
-        if (bind(raw_sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-            perror("[WARN] bind(AF_PACKET)");
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        strncpy(ifr.ifr_name, iface, sizeof(ifr.ifr_name) - 1);
+        if (ioctl(raw_sock, SIOCGIFINDEX, &ifr) < 0) {
+            fprintf(stderr, "[WARN] ioctl(SIOCGIFINDEX) failed for %s, listening on all interfaces: %s\n",
+                    iface, strerror(errno));
         } else {
-            printf("\033[1;32m[eBPF Kernel] Attached socket filter to interface %s (ifindex=%d)\033[0m\n",
-                   iface, ifr.ifr_ifindex);
+            struct sockaddr_ll sll;
+            memset(&sll, 0, sizeof(sll));
+            sll.sll_family = AF_PACKET;
+            sll.sll_ifindex = ifr.ifr_ifindex;
+            sll.sll_protocol = htons(ETH_P_IP);
+            if (bind(raw_sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+                perror("[WARN] bind(AF_PACKET)");
+            } else {
+                printf("\033[1;32m[eBPF Kernel] Attached socket filter to interface %s (ifindex=%d)\033[0m\n",
+                       iface, ifr.ifr_ifindex);
+            }
         }
     }
 
@@ -296,7 +342,8 @@ int main(int argc, char *argv[]) {
     }
     printf("\033[1;32m[eBPF Kernel] SO_ATTACH_BPF hook active! In-kernel packet filtering enabled.\033[0m\n");
 
-    // 5. 连接从机
+    // 5. 通知本机 Master 进入 eBPF 旁路同步模式（关闭 2050 重复转发）并连接从机
+    notify_master_ebpf(master_port, 1);
     int slave_fd = -1;
     printf("[eBPF Sync] Connecting to Slave %s:%d...\n", slave_ip, slave_port);
     slave_fd = connect_to_slave(slave_ip, slave_port);
@@ -319,8 +366,11 @@ int main(int argc, char *argv[]) {
         int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
         if (nready <= 0) continue;
 
-        ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, NULL, NULL);
+        struct sockaddr_ll from;
+        socklen_t fromlen = sizeof(from);
+        ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &fromlen);
         if (n <= 0) continue;
+        if (fromlen >= (socklen_t)sizeof(from) && from.sll_pkttype == PACKET_OUTGOING) continue;
 
         if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
         struct iphdr *iph = (struct iphdr *)(buffer + 14);
@@ -398,7 +448,11 @@ int main(int argc, char *argv[]) {
     }
 
     printf("\n\033[1;33m[eBPF Daemon] Shutting down gracefully...\033[0m\n");
-    if (slave_fd >= 0) close(slave_fd);
+    notify_master_ebpf(master_port, 0);
+    if (slave_fd >= 0) {
+        send_replconf_fd(slave_fd, 0);
+        close(slave_fd);
+    }
     close(raw_sock);
     close(bpf_fd);
     if (g_sync_buf) free(g_sync_buf);

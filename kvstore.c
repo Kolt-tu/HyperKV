@@ -646,9 +646,14 @@ int journal_replay(void) {
     return 0;
 }
 
+static int g_ebpf_sync_active = 0;
+static char **g_ebpf_slave_wbuf = NULL;
+
 static inline void propagate(const char *cmd, const char *key, const char *value) {
     if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
-    if (g_config.persistence != KVS_PERSIST_JOURNAL && !repl_has_slaves()) return;
+    int do_journal = (g_config.persistence == KVS_PERSIST_JOURNAL);
+    int do_repl    = (!g_ebpf_sync_active && repl_has_slaves());
+    if (!do_journal && !do_repl) return;
     if (!key || key[0] == '\0') return;
 
     char op[16];
@@ -660,8 +665,8 @@ static inline void propagate(const char *cmd, const char *key, const char *value
     static int   buf_cap = 0;
     int n = resp_encode_cmd(&buf, &buf_cap, op, key, value);
     if (n <= 0) return;
-    if (g_config.persistence == KVS_PERSIST_JOURNAL) journal_feed(buf, (size_t)n);
-    repl_feed(buf, (size_t)n);
+    if (do_journal) journal_feed(buf, (size_t)n);
+    if (do_repl)    repl_feed(buf, (size_t)n);
 }
 
 /* =====================================================================
@@ -669,7 +674,8 @@ static inline void propagate(const char *cmd, const char *key, const char *value
  * ===================================================================== */
 
 static inline bool readonly_reject(kvs_out_t *o) {
-    if (g_config.role == KVS_ROLE_SLAVE && !tl_repl_apply) {
+    if (g_config.role == KVS_ROLE_SLAVE && !tl_repl_apply &&
+        !(o && g_ebpf_slave_wbuf && o->buf == g_ebpf_slave_wbuf)) {
         out_error(o, "READONLY You can't write against a read only replica.");
         return true;
     }
@@ -1038,6 +1044,18 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         return out_status(o, "OK");
     }
 
+    if (strcasecmp(cmd, "REPLCONF") == 0) {
+        if (argc == 3 && strcasecmp(argv[1], "EBPF") == 0) {
+            int on = atoi(argv[2]) ? 1 : 0;
+            g_ebpf_sync_active = on;
+            if (g_config.role == KVS_ROLE_SLAVE) {
+                g_ebpf_slave_wbuf = (on && o) ? o->buf : NULL;
+            }
+            LOG_INFO("ebpf_sync replication mode %s", on ? "ENABLED" : "DISABLED");
+        }
+        return out_status(o, "OK");
+    }
+
     char msg[128];
     snprintf(msg, sizeof(msg), "ERR unknown command '%.64s'", cmd);
     out_error(o, msg);
@@ -1160,7 +1178,11 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
                     pthread_mutex_lock(&g_data_lock);
                     locked = 1;
                 }
+                int is_ebpf_stream = (g_config.role == KVS_ROLE_SLAVE && g_ebpf_slave_wbuf &&
+                                      wbuf == g_ebpf_slave_wbuf && strcasecmp(c0, "REPLCONF") != 0);
+                int saved_wlen = wlen ? *wlen : 0;
                 kvs_execute(argc, argv, argl, o);
+                if (is_ebpf_stream && wlen) *wlen = saved_wlen;
             }
         }
     }
