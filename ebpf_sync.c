@@ -27,6 +27,18 @@
 #define DEFAULT_SLAVE_PORT  2000
 #define DEFAULT_IFACE       "any"
 #define BUFFER_SIZE         65536
+#define EBPF_FLUSH_BATCH_BYTES 32768
+#define EBPF_FLUSH_MAX_DELAY_MS 5
+
+static long long ebpf_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0) {
+        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000LL;
+}
 
 static volatile int g_running = 1;
 static unsigned long g_stat_intercepted = 0;
@@ -234,17 +246,24 @@ static void notify_master_ebpf(int port, int on) {
 static int connect_to_slave(const char *ip, int port);
 
 static int send_all_retry(int *slave_fd, const char *slave_ip, int slave_port, const char *buf, size_t len) {
+    static long long last_ok_ms = 0;
     if (len == 0) return 0;
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (*slave_fd < 0) *slave_fd = connect_to_slave(slave_ip, slave_port);
-        if (*slave_fd < 0) return -1;
-        /* 检测对端是否已提前关闭连接（如从机刚重启），避免 send 丢第一批 */
-        char probe;
-        ssize_t pk = recv(*slave_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (pk == 0 || (pk < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            close(*slave_fd);
+        if (*slave_fd < 0) {
             *slave_fd = connect_to_slave(slave_ip, slave_port);
-            if (*slave_fd < 0) return -1;
+            last_ok_ms = 0;
+        }
+        if (*slave_fd < 0) return -1;
+        /* 低频探测对端是否已提前关闭连接（避免每次发送前都执行一次 recv MSG_PEEK 系统调用） */
+        long long now = ebpf_now_ms();
+        if (last_ok_ms == 0 || now - last_ok_ms >= 500) {
+            char probe;
+            ssize_t pk = recv(*slave_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (pk == 0 || (pk < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                close(*slave_fd);
+                *slave_fd = connect_to_slave(slave_ip, slave_port);
+                if (*slave_fd < 0) return -1;
+            }
         }
         size_t off = 0;
         int failed = 0;
@@ -257,11 +276,15 @@ static int send_all_retry(int *slave_fd, const char *slave_ip, int slave_port, c
             } else {
                 close(*slave_fd);
                 *slave_fd = -1;
+                last_ok_ms = 0;
                 failed = 1;
                 break;
             }
         }
-        if (!failed) return 0;
+        if (!failed) {
+            last_ok_ms = ebpf_now_ms();
+            return 0;
+        }
     }
     return -1;
 }
@@ -388,14 +411,25 @@ int main(int argc, char *argv[]) {
     unsigned char buffer[BUFFER_SIZE];
     char out_batch[65536];
     size_t out_len = 0;
+    long long last_flush_ms = ebpf_now_ms();
 
     while (g_running) {
         fd_set rset;
         FD_ZERO(&rset);
         FD_SET(raw_sock, &rset);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 }; // 200ms
+        struct timeval tv = out_len > 0
+            ? (struct timeval){ .tv_sec = 0, .tv_usec = 5000 }
+            : (struct timeval){ .tv_sec = 0, .tv_usec = 200000 };
         int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
-        if (nready <= 0) continue;
+        if (nready == 0) {
+            if (out_len > 0) {
+                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                out_len = 0;
+                last_flush_ms = ebpf_now_ms();
+            }
+            continue;
+        }
+        if (nready < 0) continue;
 
         /* 一次性非阻塞排空内核缓冲区里积压的所有包，避免阻塞丢包 */
         while (g_running) {
@@ -428,6 +462,11 @@ int main(int argc, char *argv[]) {
 
             // 探测点 A：探测到 SYNC 指令
             if (is_sync_start(payload, payload_len)) {
+                if (out_len > 0) {
+                    send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                    out_len = 0;
+                    last_flush_ms = ebpf_now_ms();
+                }
                 struct timeval now;
                 gettimeofday(&now, NULL);
                 struct tm *tm_info = localtime(&now.tv_sec);
@@ -476,21 +515,35 @@ int main(int argc, char *argv[]) {
                     if (out_len + (size_t)payload_len > sizeof(out_batch)) {
                         send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
                         out_len = 0;
+                        last_flush_ms = ebpf_now_ms();
                     }
                     if ((size_t)payload_len <= sizeof(out_batch)) {
                         memcpy(out_batch + out_len, payload, (size_t)payload_len);
                         out_len += (size_t)payload_len;
+                        if (out_len >= EBPF_FLUSH_BATCH_BYTES) {
+                            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                            out_len = 0;
+                            last_flush_ms = ebpf_now_ms();
+                        }
                     } else {
                         send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
+                        last_flush_ms = ebpf_now_ms();
                     }
                 }
             }
         }
 
-        if (out_len > 0) {
+        if (out_len >= EBPF_FLUSH_BATCH_BYTES ||
+            (out_len > 0 && ebpf_now_ms() - last_flush_ms >= EBPF_FLUSH_MAX_DELAY_MS)) {
             send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
             out_len = 0;
+            last_flush_ms = ebpf_now_ms();
         }
+    }
+
+    if (out_len > 0) {
+        send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+        out_len = 0;
     }
 
     printf("\n\033[1;33m[eBPF Daemon] Shutting down gracefully...\033[0m\n");

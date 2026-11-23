@@ -208,22 +208,49 @@ static void out_bulk(kvs_out_t *o, const char *s, int n) {
  *      落盘使用 io_uring，加载使用 mmap。
  * ===================================================================== */
 
+static inline int u64_to_dec(char *dst, size_t v) {
+    char tmp[24];
+    int len = 0;
+    do {
+        tmp[len++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (int i = 0; i < len; i++) {
+        dst[i] = tmp[len - 1 - i];
+    }
+    return len;
+}
+
 static int resp_encode_cmd(char **buf, int *cap, const char *op, const char *key, const char *value) {
     size_t lo = strlen(op), lk = strlen(key), lv = value ? strlen(value) : 0;
-    size_t need = lo + lk + lv + 64;
+    size_t need = lo + lk + lv + 96;
     if (need > (size_t)*cap) {
         char *p = (char *)realloc(*buf, need);
         if (!p) return -1;
         *buf = p;
         *cap = (int)need;
     }
-    int n;
+    char *w = *buf;
     if (value) {
-        n = snprintf(*buf, *cap, "*3\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n", lo, op, lk, key, lv, value);
+        memcpy(w, "*3\r\n$", 5); w += 5;
     } else {
-        n = snprintf(*buf, *cap, "*2\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n", lo, op, lk, key);
+        memcpy(w, "*2\r\n$", 5); w += 5;
     }
-    return n;
+    w += u64_to_dec(w, lo);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, op, lo); w += lo;
+    memcpy(w, "\r\n$", 3); w += 3;
+    w += u64_to_dec(w, lk);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, key, lk); w += lk;
+    if (value) {
+        memcpy(w, "\r\n$", 3); w += 3;
+        w += u64_to_dec(w, lv);
+        *w++ = '\r'; *w++ = '\n';
+        memcpy(w, value, lv); w += lv;
+    }
+    *w++ = '\r'; *w++ = '\n';
+    return (int)(w - *buf);
 }
 
 #if ENABLE_RBTREE
@@ -323,6 +350,27 @@ int per_save_snapshot(void) {
 
     snap_builder_t sb;
     memset(&sb, 0, sizeof(sb));
+
+    size_t est = 0;
+#if ENABLE_ARRAY
+    if (global_array.total > 0) est += (size_t)global_array.total;
+#endif
+#if ENABLE_HASH
+    if (global_hash.count > 0) est += (size_t)global_hash.count;
+#endif
+#if ENABLE_SKIPTABLE
+    if (global_skiptable.count > 0) est += (size_t)global_skiptable.count;
+#endif
+    if (est > 0) {
+        size_t max_bytes = 256ULL * 1024ULL * 1024ULL;
+        size_t init_cap = (est <= (max_bytes - 4096) / 48) ? (est * 48 + 4096) : max_bytes;
+        if (init_cap < 256 * 1024) init_cap = 256 * 1024;
+        char *pre = (char *)malloc(init_cap);
+        if (pre) {
+            sb.buf = pre;
+            sb.cap = init_cap;
+        }
+    }
 
     /* 先预留文件头空间 */
     kvs_snap_header_t hdr;
@@ -1233,10 +1281,13 @@ static void kvs_shutdown(int signum) {
     pthread_mutex_lock(&g_data_lock);
     if (g_config.role == KVS_ROLE_SLAVE) {
         /* 从机不写本地持久化文件 */
-    } else if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
-        /* King演示规范：只做收到save指令保存，不做退出保存 */ // per_save_snapshot();
     } else {
-        journal_close();
+        repl_flush_stage_locked();
+        if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
+            /* King演示规范：只做收到save指令保存，不做退出保存 */ // per_save_snapshot();
+        } else {
+            journal_close();
+        }
     }
     dest_kvengine();
     kvs_mem_record_end();
@@ -1251,7 +1302,8 @@ int kvs_before_sleep(void) {
         timeout = journal_before_sleep();
     }
     if (g_config.role == KVS_ROLE_MASTER) {
-        repl_before_sleep();
+        int rt = repl_before_sleep();
+        if (rt >= 0 && (timeout < 0 || rt < timeout)) timeout = rt;
     }
     return timeout;
 }

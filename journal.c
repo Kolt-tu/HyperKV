@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/mman.h>
@@ -146,11 +147,19 @@ static off_t  j_synced;
 static int    j_fsync_inflight;
 static off_t  j_fsync_target;
 static long long j_last_fsync_ms;
+static long long j_last_write_ms;
+
+#define J_BATCH_BYTES        16384
+#define J_BATCH_MAX_DELAY_MS 5
 
 static unsigned long long j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes;
 static uint32_t j_running_crc32 = 0;
 
 static long long now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0) {
+        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    }
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
@@ -341,6 +350,7 @@ int journal_open(const char *path, int fsync_policy) {
 
     j_written = j_synced = j_file_end;
     j_last_fsync_ms = now_ms();
+    j_last_write_ms = j_last_fsync_ms;
     j_stat_commands = j_stat_writes = j_stat_fsyncs = j_stat_bytes = 0;
     j_running_crc32 = 0;
 
@@ -408,13 +418,23 @@ int journal_before_sleep(void) {
         while (j_write_inflight) reap_wait();
     }
 
-    if (start_write_if_idle() != NULL) {
+    int fsync_due = (j_policy == JOURNAL_FSYNC_EVERYSEC &&
+                     (j_written > j_synced || j_active.len > 0 || j_flight.len > 0) &&
+                     now - j_last_fsync_ms >= 1000);
+    int want_write = (j_flight.len > 0) ||
+                     (j_active.len >= J_BATCH_BYTES) ||
+                     (j_active.len > 0 && (fsync_due || now - j_last_write_ms >= J_BATCH_MAX_DELAY_MS));
+
+    if (want_write && start_write_if_idle() != NULL) {
         io_uring_submit(&j_ring);
+        j_last_write_ms = now;
     }
     /* 顺手收割无需等待即可完成的 CQE，但不阻塞等待磁盘写完 */
     reap();
-    if (!j_write_inflight && j_active.len > 0 && start_write_if_idle() != NULL) {
+    if (!j_write_inflight && (j_flight.len > 0 || j_active.len >= J_BATCH_BYTES) &&
+        start_write_if_idle() != NULL) {
         io_uring_submit(&j_ring);
+        j_last_write_ms = now;
     }
 
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && !j_fsync_inflight &&
@@ -424,7 +444,11 @@ int journal_before_sleep(void) {
     }
 
     if (j_write_error) return 100;
-    if (j_write_inflight || j_fsync_inflight || j_active.len > 0) return 1;
+    if (j_write_inflight || j_fsync_inflight) return 1;
+    if (j_active.len > 0) {
+        long long wleft = J_BATCH_MAX_DELAY_MS - (now - j_last_write_ms);
+        return wleft > 0 ? (int)wleft : 1;
+    }
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
         long long left = 1000 - (now - j_last_fsync_ms);
         return left > 0 ? (int)left : 0;
@@ -481,6 +505,7 @@ void journal_close(void) {
     free(j_flight.data);
     memset(&j_active, 0, sizeof(j_active));
     memset(&j_flight, 0, sizeof(j_flight));
+    j_last_write_ms = 0;
 }
 
 void journal_get_stats(journal_stats_t *st) {

@@ -13,7 +13,21 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sched.h>
+#include <time.h>
 #include <sys/time.h>
+
+#define REPL_WAKE_BATCH_BYTES  32768
+#define REPL_WAKE_MAX_DELAY_MS 5
+
+static long long repl_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0) {
+        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000LL;
+}
 
 pthread_mutex_t g_data_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -77,12 +91,15 @@ typedef struct {
     unsigned long long writes_during_sync;   // 快照发送期间主机上发生的写命令数（老师要求验证的场景）
     unsigned long long sent_bytes;
     int    want_close;
+    int    epollout_armed;
 } repl_slave_t;
 
 static repl_slave_t     g_slaves[REPL_MAX_SLAVES];
 static pthread_mutex_t  g_slaves_lock = PTHREAD_MUTEX_INITIALIZER;
 static int              g_online_slaves = 0;       // 修改在 g_slaves_lock 内，repl_feed 无锁快速读取
 static int              g_need_wake = 0;          // 本轮事件循环有新数据要发，由 repl_before_sleep 统一唤醒复制线程
+static long long        g_last_wake_ms = 0;
+static rbuf_t           g_stage = {0};             // 主线程暂存写缓冲（受 g_data_lock 保护，批量刷入从机队列）
 static int g_repl_epfd = -1, g_repl_wakefd = -1, g_repl_listenfd = -1;
 
 #define TAG_LISTEN  (-1)
@@ -116,34 +133,62 @@ int repl_has_slaves(void) {
     return ATOMIC_GET(g_online_slaves) > 0;
 }
 
-void repl_feed(const char *data, size_t len) {
-    if (ATOMIC_GET(g_online_slaves) == 0) return;
-    int need_wake = 0;
-
-    pthread_mutex_lock(&g_slaves_lock);
+// 将暂存缓冲刷入所有在线从机队列（调用方必须同时持有 g_data_lock 与 g_slaves_lock）
+static void repl_drain_stage_both_locked(void) {
+    if (g_stage.len == 0) return;
+    int woke_any = 0;
     for (int i = 0; i < REPL_MAX_SLAVES; i++) {
         repl_slave_t *s = &g_slaves[i];
         if (s->state != SLAVE_ONLINE || ATOMIC_GET(s->want_close)) continue;
-        if (s->pending.len == 0) need_wake = 1;       // 缓冲区原来是空的，复制线程可能在睡，需要叫醒
-        // 积压检查只看 pending（主线程和复制线程都在锁内访问它）；
-        // sending 属于复制线程，这里不能读
-        if (rbuf_append(&s->pending, data, len) < 0 || s->pending.len > REPL_OUTPUT_LIMIT) {
+        if (rbuf_append(&s->pending, g_stage.data, g_stage.len) < 0 || s->pending.len > REPL_OUTPUT_LIMIT) {
             ATOMIC_SET(s->want_close, 1);
-            need_wake = 1;
         }
         if (s->in_sync) s->writes_during_sync++;
+        woke_any = 1;
     }
-    pthread_mutex_unlock(&g_slaves_lock);
-    if (need_wake) g_need_wake = 1;
+    ATOMIC_SET(g_stage.len, 0);
+    if (woke_any) ATOMIC_SET(g_need_wake, 1);
 }
 
-// 主线程每轮事件循环调用一次：本轮有新写命令就唤醒复制线程发送（一轮只做一次 eventfd 系统调用）
-void repl_before_sleep(void) {
-    if (!g_need_wake) return;
-    g_need_wake = 0;
-    uint64_t one = 1;
-    ssize_t n = write(g_repl_wakefd, &one, sizeof(one));
-    (void)n;
+void repl_flush_stage_locked(void) {
+    if (g_stage.len == 0) return;
+    pthread_mutex_lock(&g_slaves_lock);
+    repl_drain_stage_both_locked();
+    pthread_mutex_unlock(&g_slaves_lock);
+}
+
+void repl_feed(const char *data, size_t len) {
+    if (ATOMIC_GET(g_online_slaves) == 0) return;
+    if (rbuf_append(&g_stage, data, len) < 0) return;
+    if (g_stage.len >= REPL_WAKE_BATCH_BYTES) {
+        repl_flush_stage_locked();
+    }
+}
+
+// 主线程每轮事件循环调用一次：积攒到批次阈值或超过最大延迟后唤醒复制线程发送（减少锁竞争、eventfd 与网卡小包中断）
+int repl_before_sleep(void) {
+    size_t slen = ATOMIC_GET(g_stage.len);
+    int nw = ATOMIC_GET(g_need_wake);
+    if (slen == 0 && !nw) return -1;
+
+    long long now = repl_now_ms();
+    if (!nw && slen < REPL_WAKE_BATCH_BYTES && now - g_last_wake_ms < REPL_WAKE_MAX_DELAY_MS) {
+        long long left = REPL_WAKE_MAX_DELAY_MS - (now - g_last_wake_ms);
+        return left > 0 ? (int)left : 1;
+    }
+    if (slen > 0) {
+        pthread_mutex_lock(&g_data_lock);
+        repl_flush_stage_locked();
+        pthread_mutex_unlock(&g_data_lock);
+    }
+    if (ATOMIC_GET(g_need_wake)) {
+        ATOMIC_SET(g_need_wake, 0);
+        g_last_wake_ms = now;
+        uint64_t one = 1;
+        ssize_t n = write(g_repl_wakefd, &one, sizeof(one));
+        (void)n;
+    }
+    return -1;
 }
 
 // kvs_foreach 的回调：把一条数据编码成 RESP 追加到缓冲区
@@ -166,9 +211,11 @@ static void slave_full_sync(int idx) {
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
 
-    // 加数据锁：这一刻之前的写命令都在快照里，之后的写命令都会进入 pending
+    // 加数据锁：先把暂存缓冲冲刷给已有在线从机，保证全量快照与增量流的严格顺序
     pthread_mutex_lock(&g_data_lock);
     pthread_mutex_lock(&g_slaves_lock);
+
+    repl_drain_stage_both_locked();
 
     s->pending.len = 0;
     kvs_foreach(snapshot_visit, &s->pending);
@@ -201,7 +248,10 @@ static void slave_try_send(int idx) {
             pthread_mutex_lock(&g_slaves_lock);
             if (s->pending.len == 0) {
                 pthread_mutex_unlock(&g_slaves_lock);
-                epoll_set(s->fd, idx, EPOLLIN, EPOLL_CTL_MOD);
+                if (s->epollout_armed) {
+                    epoll_set(s->fd, idx, EPOLLIN, EPOLL_CTL_MOD);
+                    s->epollout_armed = 0;
+                }
                 return;
             }
             rbuf_t tmp = s->sending;
@@ -230,7 +280,10 @@ static void slave_try_send(int idx) {
                 }
             }
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            epoll_set(s->fd, idx, EPOLLIN | EPOLLOUT, EPOLL_CTL_MOD);   // 内核发送缓冲区满了，等可写
+            if (!s->epollout_armed) {
+                epoll_set(s->fd, idx, EPOLLIN | EPOLLOUT, EPOLL_CTL_MOD);   // 内核发送缓冲区满了，等可写
+                s->epollout_armed = 1;
+            }
             return;
         } else if (n < 0 && errno == EINTR) {
             continue;

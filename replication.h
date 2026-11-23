@@ -31,8 +31,10 @@ extern __thread int tl_repl_apply;
 int  repl_master_start(const char *bind_ip, int port);
 // 主机：主线程执行完一条写命令后调用，把 RESP 编码的命令追加给所有在线从机
 void repl_feed(const char *data, size_t len);
-// 主机：主线程每轮事件循环调用，把本轮积攒的写命令交给复制线程发送
-void repl_before_sleep(void);
+// 主机：将主线程暂存缓冲刷入在线从机发送队列（调用方需已持有 g_data_lock）
+void repl_flush_stage_locked(void);
+// 主机：主线程每轮事件循环调用，把本轮积攒的写命令交给复制线程发送（返回等待超时 ms，-1 表示无限等待）
+int  repl_before_sleep(void);
 int  repl_has_slaves(void);
 
 // 从机：启动复制线程，连接主机
