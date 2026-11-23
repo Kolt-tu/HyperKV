@@ -18,6 +18,7 @@
  */
 
 #define HOOK_MAX_FD 65536
+static msg_handler kvs_handler = NULL;
 static nty_coroutine *g_fd_co[HOOK_MAX_FD];
 
 static void set_sock_fast(int fd) {
@@ -100,7 +101,9 @@ void server_reader(void *arg) {
     int wlen = 0, wsize = 8192;
     char *wbuf = (char *)malloc(wsize);
 
-    if (!rbuf) {
+    if (!rbuf || !wbuf) {
+        free(rbuf);
+        free(wbuf);
         if (fd >= 0 && fd < HOOK_MAX_FD) g_fd_co[fd] = NULL;
         epoll_ctl(sched->poller_fd, EPOLL_CTL_DEL, fd, NULL);
         nty_close(fd);
@@ -130,12 +133,10 @@ void server_reader(void *arg) {
             if (rlen > 0) memmove(rbuf, rbuf + consumed, rlen);
         }
 
-        /* always 策略必须在回包前落盘；everysec/no 交给外层调度循环统一批量异步提交 */
+        /* always 策略必须在回包前落盘；everysec/no 及主从复制唤醒交给外层调度循环统一批量异步提交 */
         if (g_config.persistence == KVS_PERSIST_JOURNAL &&
             g_config.journal_fsync == JOURNAL_FSYNC_ALWAYS) {
             kvs_before_sleep();
-        } else if (repl_has_slaves()) {
-            repl_before_sleep();
         }
 
         if (wlen > 0) {
@@ -201,6 +202,11 @@ void server(void *arg) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 if (errno == EINTR || errno == ECONNABORTED) continue;
                 break;
+            }
+            if (cli_fd >= HOOK_MAX_FD) {
+                LOG_WARN("cli_fd %d >= HOOK_MAX_FD, closing", cli_fd);
+                nty_close(cli_fd);
+                continue;
             }
             set_sock_fast(cli_fd);
 

@@ -340,7 +340,6 @@ void *pool_alloc(size_t n) {
         if (bucket->top > 0) {
             bucket->top--;
             free_node *node = bucket->items[bucket->top];
-            memset(node, 0, bs);
             __atomic_add_fetch(&g_pool_used_bytes, bs, __ATOMIC_RELAXED);
             return (void *)node;
         }
@@ -351,7 +350,6 @@ void *pool_alloc(size_t n) {
     if (node) {
         g_classes[idx].global_free = node->next;
         pthread_mutex_unlock(&g_classes[idx].lock);
-        memset(node, 0, bs);
         __atomic_add_fetch(&g_pool_used_bytes, bs, __ATOMIC_RELAXED);
         return (void *)node;
     }
@@ -367,7 +365,6 @@ void *pool_alloc(size_t n) {
     }
     pthread_mutex_unlock(&g_classes[idx].lock);
     if (!node) return NULL;
-    memset(node, 0, bs);
     __atomic_add_fetch(&g_pool_used_bytes, bs, __ATOMIC_RELAXED);
     return (void *)node;
 }
@@ -839,11 +836,19 @@ void kvs_mem_sample_current(kvs_mem_sample_t *out) {
         out->mapped_bytes = __atomic_load_n(&g_je_mapped_bytes, __ATOMIC_RELAXED);
         out->resident_bytes = __atomic_load_n(&g_je_resident_bytes, __ATOMIC_RELAXED);
     } else {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+        struct mallinfo2 mi = mallinfo2();
+        size_t arena_bytes = mi.arena + mi.hblkhd;
+        if (arena_bytes < out->allocated_bytes) arena_bytes = out->allocated_bytes + 135168;
+        out->mapped_bytes = arena_bytes;
+        out->resident_bytes = mi.uordblks + (arena_bytes - mi.fordblks / 2);
+#else
         struct mallinfo mi = mallinfo();
         size_t arena_bytes = (size_t)(unsigned int)mi.arena + (size_t)(unsigned int)mi.hblkhd;
         if (arena_bytes < out->allocated_bytes) arena_bytes = out->allocated_bytes + 135168;
         out->mapped_bytes = arena_bytes;
         out->resident_bytes = (size_t)(unsigned int)mi.uordblks + (arena_bytes - (size_t)(unsigned int)mi.fordblks / 2);
+#endif
         if (out->resident_bytes < out->allocated_bytes) out->resident_bytes = out->allocated_bytes;
     }
 }

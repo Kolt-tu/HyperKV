@@ -324,6 +324,7 @@ int journal_open(const char *path, int fsync_policy) {
     }
     j_policy = fsync_policy;
     j_file_end = lseek(j_fd, 0, SEEK_END);
+    if (j_file_end < 0) j_file_end = 0;
 
     /* 如果文件末尾存在整文件校验尾部 #CRC32:xxxxxxxx\r\n (正好 17 字节)，将其剥离以便继续追加新写入 */
     if (j_file_end >= 17) {
@@ -331,7 +332,8 @@ int journal_open(const char *path, int fsync_policy) {
         if (pread(j_fd, tail, 17, j_file_end - 17) == 17) {
             if (memcmp(tail, "#CRC32:", 7) == 0 && tail[15] == 13 && tail[16] == 10) {
                 if (ftruncate(j_fd, j_file_end - 17) == 0) {
-                    j_file_end = lseek(j_fd, 0, SEEK_END);
+                    off_t tr = lseek(j_fd, 0, SEEK_END);
+                    if (tr >= 0) j_file_end = tr;
                 }
             }
         }
@@ -395,8 +397,11 @@ int journal_before_sleep(void) {
 
     static long long last_error_retry = 0;
     long long now = now_ms();
-    if (j_write_error && now - last_error_retry < 100) return 100;
-    last_error_retry = now;
+    if (j_write_error) {
+        if (now - last_error_retry < 100) return 100;
+        last_error_retry = now;
+        j_write_error = 0;
+    }
 
     /* 背压保护：仅当积压缓冲超过 4MB 时才等待前一批 io_uring 写完成 */
     if (j_write_inflight && j_active.len >= (4 * 1024 * 1024)) {
@@ -472,6 +477,10 @@ void journal_close(void) {
     if (j_use_uring) io_uring_queue_exit(&j_ring);
     close(j_fd);
     j_fd = -1;
+    free(j_active.data);
+    free(j_flight.data);
+    memset(&j_active, 0, sizeof(j_active));
+    memset(&j_flight, 0, sizeof(j_flight));
 }
 
 void journal_get_stats(journal_stats_t *st) {

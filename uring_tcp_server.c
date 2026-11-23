@@ -6,12 +6,15 @@
 #include <unistd.h>
 #include "server.h"
 #include "log.h"
+#include "kvstore.h"
 #include <arpa/inet.h>
 #define EVENT_ACCEPT   	0
 #define EVENT_READ		1
 #define EVENT_WRITE		2
 
 #define URING_MAX_CONN  4096
+
+static msg_handler kvs_handler = NULL;
 
 struct conn_info {
 	int fd;
@@ -56,28 +59,56 @@ int U_init_server(const char *ip, unsigned short port) {
 
 #define ENTRIES_LENGTH		1024
 
-static void set_event(struct io_uring *ring, int sockfd, int event) {
+static struct io_uring_sqe *uring_get_sqe_safe(struct io_uring *ring) {
 	struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-	struct conn_info info = { .fd = sockfd, .event = event };
+	if (!sqe) {
+		io_uring_submit(ring);
+		sqe = io_uring_get_sqe(ring);
+	}
+	return sqe;
+}
+
+static int set_event(struct io_uring *ring, int sockfd, int event) {
 	struct uring_conn *u = &uconns[sockfd];
 
 	if (event == EVENT_READ) {
 		if (u->rsize - u->rlen < 16384) {         // 大 value：接收缓冲区翻倍
-			u->rsize = u->rsize ? u->rsize * 2 : BUFFER_INITIAL_SIZE;
-			while (u->rsize - u->rlen < 16384) u->rsize *= 2;
-			u->rbuf = realloc(u->rbuf, u->rsize);
+			int nsize = u->rsize ? u->rsize * 2 : BUFFER_INITIAL_SIZE;
+			while (nsize - u->rlen < 16384) nsize *= 2;
+			char *p = realloc(u->rbuf, nsize);
+			if (!p) {
+				LOG_ERROR("uring realloc rbuf failed on fd=%d", sockfd);
+				return -1;
+			}
+			u->rbuf = p;
+			u->rsize = nsize;
 		}
+	}
+
+	struct io_uring_sqe *sqe = uring_get_sqe_safe(ring);
+	if (!sqe) {
+		LOG_ERROR("uring SQ full, failed to queue event=%d on fd=%d", event, sockfd);
+		return -1;
+	}
+	struct conn_info info = { .fd = sockfd, .event = event };
+
+	if (event == EVENT_READ) {
 		io_uring_prep_recv(sqe, sockfd, u->rbuf + u->rlen, u->rsize - u->rlen, 0);
 	} else {
 		io_uring_prep_send(sqe, sockfd, u->wbuf + u->wpos, u->wlen - u->wpos, 0);
 	}
 	memcpy(&sqe->user_data, &info, sizeof(struct conn_info));
+	return 0;
 }
 
 int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr,
 					socklen_t *addrlen, int flags) {
 
-	struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+	struct io_uring_sqe *sqe = uring_get_sqe_safe(ring);
+	if (!sqe) {
+		LOG_ERROR("uring SQ full, failed to queue accept on fd=%d", sockfd);
+		return -1;
+	}
 
 	struct conn_info accept_info = {
 		.fd = sockfd,
@@ -138,11 +169,12 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 
 			if (result.event == EVENT_ACCEPT) {
 
+				len = sizeof(clientaddr);
 				set_event_accept(&ring, sockfd, (struct sockaddr*)&clientaddr, &len, 0);
 				int connfd = ret;
 				if (connfd < 0) continue;
 				if (connfd >= URING_MAX_CONN) { close(connfd); continue; }
-				set_event(&ring, connfd, EVENT_READ);
+				if (set_event(&ring, connfd, EVENT_READ) < 0) { uconn_close(connfd); }
 
 			} else if (result.event == EVENT_READ) {
 
@@ -151,14 +183,28 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 				u->rlen += ret;
 
 				int consumed = kvs_handler(u->rbuf, u->rlen, &u->wbuf, &u->wlen, &u->wsize);
-				if (consumed < 0) { uconn_close(result.fd); continue; }
+				if (consumed < 0) {
+					if (u->wlen > u->wpos) {
+						ssize_t sr = send(result.fd, u->wbuf + u->wpos, u->wlen - u->wpos, MSG_NOSIGNAL);
+						(void)sr;
+					}
+					uconn_close(result.fd);
+					continue;
+				}
 				if (consumed > 0) {
 					u->rlen -= consumed;
 					if (u->rlen > 0) memmove(u->rbuf, u->rbuf + consumed, u->rlen);
 				}
 
-				if (u->wlen > u->wpos) set_event(&ring, result.fd, EVENT_WRITE);
-				else                   set_event(&ring, result.fd, EVENT_READ);
+				if (g_config.persistence == KVS_PERSIST_JOURNAL &&
+					g_config.journal_fsync == JOURNAL_FSYNC_ALWAYS) {
+					kvs_before_sleep();
+				}
+
+				int ev_rc = (u->wlen > u->wpos)
+					? set_event(&ring, result.fd, EVENT_WRITE)
+					: set_event(&ring, result.fd, EVENT_READ);
+				if (ev_rc < 0) { uconn_close(result.fd); }
 
 			} else if (result.event == EVENT_WRITE) {
 
@@ -166,10 +212,10 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 				if (ret < 0) { uconn_close(result.fd); continue; }
 				u->wpos += ret;
 				if (u->wpos < u->wlen) {                // 没发完，继续发
-					set_event(&ring, result.fd, EVENT_WRITE);
+					if (set_event(&ring, result.fd, EVENT_WRITE) < 0) { uconn_close(result.fd); }
 				} else {
 					u->wlen = u->wpos = 0;
-					set_event(&ring, result.fd, EVENT_READ);
+					if (set_event(&ring, result.fd, EVENT_READ) < 0) { uconn_close(result.fd); }
 				}
 			}
 		}

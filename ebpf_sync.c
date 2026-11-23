@@ -130,6 +130,23 @@ static int load_ebpf_filter(int target_port) {
     return bpf_fd;
 }
 
+// 检查命令名是否为需要同步的写操作
+static int match_write_cmd(const char *cmd) {
+    static const char *const write_cmds[] = {
+        "SET", "RSET", "HSET", "SSET",
+        "DEL", "RDEL", "HDEL", "SDEL",
+        "MOD", "RMOD", "HMOD", "SMOD",
+        "MSET", "RMSET", "HMSET", "SMSET",
+        "FLUSHALL", "LPUSH", "RPUSH", "SADD",
+        "ZADD", "INCR", "DECR"
+    };
+    size_t n = sizeof(write_cmds) / sizeof(write_cmds[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(cmd, write_cmds[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 // 检查是否为写操作（SET / DEL / HSET / LPUSH 等）
 static int is_write_command(const char *payload, int len) {
     if (len <= 0) return 0;
@@ -150,20 +167,7 @@ static int is_write_command(const char *payload, int len) {
                         buf[i] = toupper((unsigned char)cmd_start[i]);
                         i++;
                     }
-                    if (strcmp(buf, "SET") == 0 || strcmp(buf, "RSET") == 0 ||
-                        strcmp(buf, "HSET") == 0 || strcmp(buf, "SSET") == 0 ||
-                        strcmp(buf, "DEL") == 0 || strcmp(buf, "RDEL") == 0 ||
-                        strcmp(buf, "HDEL") == 0 || strcmp(buf, "SDEL") == 0 ||
-                        strcmp(buf, "MOD") == 0 || strcmp(buf, "RMOD") == 0 ||
-                        strcmp(buf, "HMOD") == 0 || strcmp(buf, "SMOD") == 0 ||
-                        strcmp(buf, "MSET") == 0 || strcmp(buf, "RMSET") == 0 ||
-                        strcmp(buf, "HMSET") == 0 || strcmp(buf, "SMSET") == 0 ||
-                        strcmp(buf, "FLUSHALL") == 0 || strcmp(buf, "LPUSH") == 0 ||
-                        strcmp(buf, "RPUSH") == 0 || strcmp(buf, "SADD") == 0 ||
-                        strcmp(buf, "ZADD") == 0 || strcmp(buf, "INCR") == 0 ||
-                        strcmp(buf, "DECR") == 0) {
-                        return 1;
-                    }
+                    if (match_write_cmd(buf)) return 1;
                 }
             }
         }
@@ -177,22 +181,7 @@ static int is_write_command(const char *payload, int len) {
     while (i < len && j < 15 && payload[i] != ' ' && payload[i] != '\r' && payload[i] != '\n') {
         cmd_upper[j++] = toupper((unsigned char)payload[i++]);
     }
-    if (strcmp(cmd_upper, "SET") == 0 || strcmp(cmd_upper, "RSET") == 0 ||
-        strcmp(cmd_upper, "HSET") == 0 || strcmp(cmd_upper, "SSET") == 0 ||
-        strcmp(cmd_upper, "DEL") == 0 || strcmp(cmd_upper, "RDEL") == 0 ||
-        strcmp(cmd_upper, "HDEL") == 0 || strcmp(cmd_upper, "SDEL") == 0 ||
-        strcmp(cmd_upper, "MOD") == 0 || strcmp(cmd_upper, "RMOD") == 0 ||
-        strcmp(cmd_upper, "HMOD") == 0 || strcmp(cmd_upper, "SMOD") == 0 ||
-        strcmp(cmd_upper, "MSET") == 0 || strcmp(cmd_upper, "RMSET") == 0 ||
-        strcmp(cmd_upper, "HMSET") == 0 || strcmp(cmd_upper, "SMSET") == 0 ||
-        strcmp(cmd_upper, "FLUSHALL") == 0 || strcmp(cmd_upper, "LPUSH") == 0 ||
-        strcmp(cmd_upper, "RPUSH") == 0 || strcmp(cmd_upper, "SADD") == 0 ||
-        strcmp(cmd_upper, "ZADD") == 0 || strcmp(cmd_upper, "INCR") == 0 ||
-        strcmp(cmd_upper, "DECR") == 0) {
-        return 1;
-    }
-
-    return 0;
+    return match_write_cmd(cmd_upper);
 }
 
 // 检查是否为 SYNC 相关控制指令（对应老师拓扑图中的 sync 和 sync finished）
@@ -510,6 +499,10 @@ int main(int argc, char *argv[]) {
         send_replconf_fd(slave_fd, 0);
         close(slave_fd);
     }
+    struct tpacket_stats kstats;
+    socklen_t klen = sizeof(kstats);
+    int has_kstats = (getsockopt(raw_sock, SOL_PACKET, PACKET_STATISTICS, &kstats, &klen) == 0);
+
     close(raw_sock);
     close(bpf_fd);
     if (g_sync_buf) free(g_sync_buf);
@@ -519,9 +512,7 @@ int main(int argc, char *argv[]) {
     printf(" * Total Packets Intercepted : %lu\n", g_stat_intercepted);
     printf(" * Write Commands Replicated : %lu\n", g_stat_replicated);
     printf(" * Writes Buffered in Sync   : %lu\n", g_stat_buffered);
-    struct tpacket_stats kstats;
-    socklen_t klen = sizeof(kstats);
-    if (getsockopt(raw_sock, SOL_PACKET, PACKET_STATISTICS, &kstats, &klen) == 0) {
+    if (has_kstats) {
         printf(" * Kernel Captured / Drops   : %u / %u packets\n", kstats.tp_packets, kstats.tp_drops);
     }
     printf(" * Total Payload Bytes       : %lu bytes\n", g_stat_bytes);

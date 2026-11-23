@@ -13,6 +13,7 @@
 static int     *g_array_hash_idx = NULL;
 static size_t   g_array_idx_cap  = 0;
 static uint32_t g_array_idx_mask = 0;
+static size_t   g_array_deleted_cnt = 0;
 static int     *g_array_free_stk = NULL;
 static int      g_array_free_top = 0;
 
@@ -49,6 +50,28 @@ static int array_find_slot(kvs_array_t *elm, const char *key, int *out_bucket) {
     return -1;
 }
 
+static void array_populate_index(const kvs_array_t *elm, int *idx_arr, size_t idx_cap) {
+    memset(idx_arr, 0xFF, idx_cap * sizeof(int));
+    uint32_t mask = (uint32_t)(idx_cap - 1);
+    for (int i = 0; i < elm->total; i++) {
+        if (!elm->table[i].key) continue;
+        uint32_t h = array_fnv1a(elm->table[i].key);
+        for (size_t step = 0; step < idx_cap; step++) {
+            int b = (int)((h + step) & mask);
+            if (idx_arr[b] == IDX_EMPTY) {
+                idx_arr[b] = i;
+                break;
+            }
+        }
+    }
+}
+
+static void array_rehash_index(kvs_array_t *elm) {
+    if (!g_array_hash_idx || !elm->table || g_array_idx_cap == 0) return;
+    array_populate_index(elm, g_array_hash_idx, g_array_idx_cap);
+    g_array_deleted_cnt = 0;
+}
+
 /* 当 table 写满时按 2 倍扩容，同时扩容空闲槽位栈并重建 2x 负载哈希索引 */
 static int array_expand(kvs_array_t *elm) {
     int old_cap = elm->capacity > 0 ? elm->capacity : KVS_ARRAY_SIZE;
@@ -73,29 +96,18 @@ static int array_expand(kvs_array_t *elm) {
         kvs_free(new_table);
         return -1;
     }
-    memset(new_idx, 0xFF, new_idx_cap * sizeof(int));
-
-    uint32_t new_mask = (uint32_t)(new_idx_cap - 1);
-    for (int i = 0; i < elm->total; i++) {
-        if (!new_table[i].key) continue;
-        uint32_t h = array_fnv1a(new_table[i].key);
-        for (size_t step = 0; step < new_idx_cap; step++) {
-            int b = (int)((h + step) & new_mask);
-            if (new_idx[b] == IDX_EMPTY) {
-                new_idx[b] = i;
-                break;
-            }
-        }
-    }
 
     kvs_free(elm->table);
     elm->table = new_table;
     elm->capacity = new_cap;
 
+    array_populate_index(elm, new_idx, new_idx_cap);
+
     free(g_array_hash_idx);
     g_array_hash_idx = new_idx;
     g_array_idx_cap = new_idx_cap;
-    g_array_idx_mask = new_mask;
+    g_array_idx_mask = (uint32_t)(new_idx_cap - 1);
+    g_array_deleted_cnt = 0;
     return 0;
 }
 
@@ -129,6 +141,9 @@ static int array_insert_new_slot(kvs_array_t *elm, const char *key, const char *
     elm->table[target_slot].key = kcopy;
     elm->table[target_slot].value = kvalue;
     if (bucket >= 0) {
+        if (g_array_hash_idx[bucket] == IDX_DELETED && g_array_deleted_cnt > 0) {
+            g_array_deleted_cnt--;
+        }
         g_array_hash_idx[bucket] = target_slot;
     }
     return 0;
@@ -160,6 +175,7 @@ int kvs_array_create(kvs_array_t *elm) {
     memset(g_array_hash_idx, 0xFF, init_idx_cap * sizeof(int));
     g_array_idx_cap = init_idx_cap;
     g_array_idx_mask = (uint32_t)(init_idx_cap - 1);
+    g_array_deleted_cnt = 0;
     g_array_free_top = 0;
 
     elm->capacity = init_cap;
@@ -194,6 +210,7 @@ int kvs_array_destroy(kvs_array_t *elm) {
     }
     g_array_idx_cap = 0;
     g_array_idx_mask = 0;
+    g_array_deleted_cnt = 0;
     g_array_free_top = 0;
     elm->capacity = 0;
     elm->total = 0;
@@ -231,11 +248,15 @@ int kvs_array_del(kvs_array_t *elm, char *key) {
 
     if (bucket >= 0) {
         g_array_hash_idx[bucket] = IDX_DELETED;
+        g_array_deleted_cnt++;
     }
     if (slot == elm->total - 1) {
         elm->total--;
     } else if (g_array_free_stk) {
         g_array_free_stk[g_array_free_top++] = slot;
+    }
+    if (g_array_idx_cap > 0 && g_array_deleted_cnt > (g_array_idx_cap >> 2)) {
+        array_rehash_index(elm);
     }
     return 0;
 }

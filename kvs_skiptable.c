@@ -1,15 +1,27 @@
 #include "kvstore.h"
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
 
+static uint64_t g_skip_rng = 0;
 
+static inline uint32_t _skip_rand32(void) {
+    uint64_t x = g_skip_rng;
+    if (x == 0) x = 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_skip_rng = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+}
 
 // 生成随机层数
 static int _random_level(kvs_skiptable_t *sl) {
     int level = 1;
-    while ((rand() % 100) < sl->p * 100 && level < sl->max_level) {
+    uint32_t thresh = (uint32_t)(sl->p * 100.0);
+    while ((_skip_rand32() % 100u) < thresh && level < sl->max_level) {
         level++;
     }
     return level;
@@ -53,7 +65,7 @@ static skiptable_node_t *_create_node(const char *key, const char *value, int le
 // 初始化跳表
 int kvs_skiptable_create(kvs_skiptable_t *sl) {
     if (!sl) return -1;
-    sl->max_level = 18;  // 固定最大层数
+    sl->max_level = 32;  // 与 update[32] 匹配的最大层数
     sl->p = 0.5;         // 概率因子
     sl->level = 1;
     sl->count = 0;
@@ -77,13 +89,16 @@ int kvs_skiptable_create(kvs_skiptable_t *sl) {
     sl->header->value = NULL;
     sl->header->level = sl->max_level;
 
-    srand((unsigned int)time(NULL));
+    if (g_skip_rng == 0) {
+        g_skip_rng = ((uint64_t)time(NULL) << 32) ^ (uintptr_t)sl ^ 0x9e3779b97f4a7c15ULL;
+        if (g_skip_rng == 0) g_skip_rng = 0x9e3779b97f4a7c15ULL;
+    }
     return 0;
 }
 
 // 销毁跳表
 void kvs_skiptable_destroy(kvs_skiptable_t *sl) {
-    if (!sl) return;
+    if (!sl || !sl->header) return;
 
     skiptable_node_t *current = sl->header->forward[0];
     skiptable_node_t *next;
@@ -191,12 +206,14 @@ int kvs_skiptable_mod(kvs_skiptable_t *sl, const char *key, const char *value) {
         return 1;  // 键不存在
     }
 
-    // 释放旧值并分配新值
-    kvs_free(current->value);
-    current->value = (char *)kvs_malloc(strlen(value) + 1);
-    if (!current->value) return -2;  // 内存分配失败
+    // 先分配并拷贝新值，失败时不破坏旧值
+    size_t vlen = strlen(value);
+    char *nv = (char *)kvs_malloc(vlen + 1);
+    if (!nv) return -2;  // 内存分配失败
+    memcpy(nv, value, vlen + 1);
 
-    strcpy(current->value, value);
+    kvs_free(current->value);
+    current->value = nv;
     return 0;
 }
 
@@ -204,7 +221,7 @@ int kvs_skiptable_mod(kvs_skiptable_t *sl, const char *key, const char *value) {
 int kvs_skiptable_del(kvs_skiptable_t *sl, const char *key) {
     if (!sl || !key) return -1;
 
-    skiptable_node_t *update[sl->max_level];
+    skiptable_node_t *update[32];
     skiptable_node_t *current = sl->header;
 
     // 查找目标节点并记录更新位置

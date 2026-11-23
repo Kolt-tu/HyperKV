@@ -373,15 +373,24 @@ int kvs_rbtree_set(kvs_rbtree_t *elm, char *key,char *value){
     char *str = kvs_rbtree_get(elm,key);
     if(str != NULL) return 1;
 	rbtree_node *node = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
-	node->key = kvs_malloc(strlen(key) + 1);
-	if (node->key == NULL) return -2;
-	memset(node->key, 0, strlen(key) + 1);
-	strcpy(node->key,key);
+	if (node == NULL) return -2;
 
-	node->value = kvs_malloc(strlen(value) + 1);
-	if (node->value == NULL) return -2;
-	memset(node->value, 0, strlen(value) + 1);
-	strcpy(node->value,value);
+	size_t klen = strlen(key);
+	node->key = kvs_malloc(klen + 1);
+	if (node->key == NULL) {
+		kvs_free(node);
+		return -2;
+	}
+	memcpy(node->key, key, klen + 1);
+
+	size_t vlen = strlen(value);
+	node->value = kvs_malloc(vlen + 1);
+	if (node->value == NULL) {
+		kvs_free(node->key);
+		kvs_free(node);
+		return -2;
+	}
+	memcpy(node->value, value, vlen + 1);
 
 	rbtree_insert(elm, node);
 
@@ -413,12 +422,14 @@ int kvs_rbtree_mod(kvs_rbtree_t *elm, char *key,char *value){
 	if(elm == NULL ||key == NULL ||value == NULL) return -1;
 	rbtree_node *node = rbtree_search(elm, key);
     if (!node || node == elm->nil) return 1;
-	kvs_free(node->value);
 
-	node->value = kvs_malloc(strlen(value) + 1);
-    if (!node->value) return -2;
-	memset(node->value, 0, strlen(value) + 1);
-	strcpy(node->value, value);
+	size_t vlen = strlen(value);
+	char *nv = kvs_malloc(vlen + 1);
+    if (!nv) return -2;
+	memcpy(nv, value, vlen + 1);
+
+	kvs_free(node->value);
+	node->value = nv;
 
 	return 0;
 }

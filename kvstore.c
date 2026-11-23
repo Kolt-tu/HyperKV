@@ -563,7 +563,7 @@ int journal_replay(void) {
     }
     size_t file_size = (size_t)st.st_size;
 
-    /* 使用 MAP_PRIVATE 私有映射：在内存中允许原位打   截断解析，不会回写磁盘文件 */
+    /* 使用 MAP_PRIVATE 私有映射：在内存中允许原位打 '\0' 截断解析，不会回写磁盘文件 */
     void *map = mmap(NULL, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED) {
         LOG_ERROR("mmap journal %s (%zu bytes) failed: %s", path, file_size, strerror(errno));
@@ -652,7 +652,7 @@ static char **g_ebpf_slave_wbuf = NULL;
 static inline void propagate(const char *cmd, const char *key, const char *value) {
     if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
     int do_journal = (g_config.persistence == KVS_PERSIST_JOURNAL);
-    int do_repl    = (!g_ebpf_sync_active && repl_has_slaves());
+    int do_repl    = (!__atomic_load_n(&g_ebpf_sync_active, __ATOMIC_RELAXED) && repl_has_slaves());
     if (!do_journal && !do_repl) return;
     if (!key || key[0] == '\0') return;
 
@@ -661,8 +661,8 @@ static inline void propagate(const char *cmd, const char *key, const char *value
     for (; cmd[i] && i < (int)sizeof(op) - 1; i++) op[i] = toupper((unsigned char)cmd[i]);
     op[i] = '\0';
 
-    static char *buf = NULL;
-    static int   buf_cap = 0;
+    static __thread char *buf = NULL;
+    static __thread int   buf_cap = 0;
     int n = resp_encode_cmd(&buf, &buf_cap, op, key, value);
     if (n <= 0) return;
     if (do_journal) journal_feed(buf, (size_t)n);
@@ -850,18 +850,18 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     if ((e = match_engine_cmd(cmd, "DEL")) >= 0) {
         if (argc != 2) return wrong_args(o, cmd);
         if (readonly_reject(o)) return;
-        kvs_engine_t *eng = &g_engines[e];
-        if (!eng->get(argv[1])) return out_int(o, 0);
-        eng->del(argv[1]);
+        int ret = g_engines[e].del(argv[1]);
+        if (ret == 1) return out_int(o, 0);
+        if (ret < 0) return out_error(o, "ERR del failed");
         propagate(cmd, argv[1], NULL);
         return out_int(o, 1);
     }
     if ((e = match_engine_cmd(cmd, "MOD")) >= 0) {
         if (argc != 3) return wrong_args(o, cmd);
         if (readonly_reject(o)) return;
-        kvs_engine_t *eng = &g_engines[e];
-        if (!eng->get(argv[1])) return out_error(o, "ERR no such key");
-        if (eng->mod(argv[1], argv[2]) < 0) return out_error(o, "ERR mod failed");
+        int ret = g_engines[e].mod(argv[1], argv[2]);
+        if (ret == 1) return out_error(o, "ERR no such key");
+        if (ret < 0) return out_error(o, "ERR mod failed");
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
@@ -1014,17 +1014,6 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         return out_status(o, "OK");
     }
 
-    if (strcasecmp(cmd, "PING") == 0) {
-        if (argc == 1) return out_status(o, "PONG");
-        if (argc == 2) return out_bulk(o, argv[1], argl[1]);
-        return wrong_args(o, cmd);
-    }
-
-    if (strcasecmp(cmd, "ECHO") == 0) {
-        if (argc != 2) return wrong_args(o, cmd);
-        return out_bulk(o, argv[1], argl[1]);
-    }
-
     if (strcasecmp(cmd, "COMMAND") == 0) {
         return out_raw(o, "*0\r\n", 4);
     }
@@ -1047,7 +1036,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
     if (strcasecmp(cmd, "REPLCONF") == 0) {
         if (argc == 3 && strcasecmp(argv[1], "EBPF") == 0) {
             int on = atoi(argv[2]) ? 1 : 0;
-            g_ebpf_sync_active = on;
+            __atomic_store_n(&g_ebpf_sync_active, on, __ATOMIC_RELAXED);
             if (g_config.role == KVS_ROLE_SLAVE) {
                 g_ebpf_slave_wbuf = (on && o) ? o->buf : NULL;
             }
@@ -1229,14 +1218,8 @@ int dest_kvengine(void) {
 static volatile sig_atomic_t g_shutdown_signal = 0;
 
 static void handle_exit_signal(int signum) {
-    static volatile sig_atomic_t exiting = 0;
-    if (exiting) _exit(0);
-    exiting = 1;
+    if (g_shutdown_signal) _exit(128 + signum);
     g_shutdown_signal = signum;
-    if (g_config.persistence == KVS_PERSIST_JOURNAL) {
-        journal_close();
-    }
-    _exit(0);
 }
 
 void kvs_flush_all(void) {

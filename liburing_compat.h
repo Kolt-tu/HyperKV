@@ -285,7 +285,15 @@ static inline int io_uring_wait_cqe(struct io_uring *ring, struct io_uring_cqe *
 
 static inline int io_uring_wait_cqe_timeout(struct io_uring *ring, struct io_uring_cqe **cqe_ptr,
                                             struct __kernel_timespec *ts) {
-    (void)ts;
+    if (io_uring_peek_cqe(ring, cqe_ptr) == 0) return 0;
+    if (!ring->emulated && ts != NULL) {
+        int timeout_ms = (int)(ts->tv_sec * 1000LL + ts->tv_nsec / 1000000LL);
+        if (timeout_ms == 0 && ts->tv_nsec > 0) timeout_ms = 1;
+        struct pollfd pfd = { .fd = ring->ring_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr == 0) return -ETIME;
+        if (pr < 0) return -errno;
+    }
     return io_uring_wait_cqe(ring, cqe_ptr);
 }
 

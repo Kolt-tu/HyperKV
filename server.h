@@ -55,9 +55,7 @@ int ws_request(struct conn *c);
 int ws_response(struct conn *c);
 #endif
 #if ENABLE_KVSTORE
-
-static msg_handler kvs_handler __attribute__((unused));
-
+int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);
 #endif
 // 由 kvstore 提供：网络层每轮等待事件之前调用（处理退出信号、提交 journal 落盘）
 // 返回值为本轮等待的超时毫秒数，-1 表示无限等待

@@ -29,20 +29,24 @@ hashnode_t *_create_node(char *key, char *value) {
 	if (!node) return NULL;
 	
 #if ENABLE_KEY_POINTER
-	char *kcopy = kvs_malloc(strlen(key) + 1);
-	if (kcopy == NULL) return NULL;
-	memset(kcopy, 0, strlen(key) + 1);
-	memcpy(kcopy, key, strlen(key));
+	size_t klen = strlen(key);
+	char *kcopy = kvs_malloc(klen + 1);
+	if (kcopy == NULL) {
+		kvs_free(node);
+		return NULL;
+	}
+	memcpy(kcopy, key, klen + 1);
 
 	node->key = kcopy;
 
-	char *kvalue = kvs_malloc(strlen(value) + 1);
+	size_t vlen = strlen(value);
+	char *kvalue = kvs_malloc(vlen + 1);
 	if (kvalue == NULL) { 
-		kvs_free(kvalue);
+		kvs_free(kcopy);
+		kvs_free(node);
 		return NULL;
 	}
-	memset(kvalue, 0, strlen(value) + 1);
-	memcpy(kvalue, value, strlen(value));
+	memcpy(kvalue, value, vlen + 1);
 
 	node->value = kvalue;
 	
@@ -120,6 +124,7 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 #endif
 
 	hashnode_t *new_node = _create_node(key, value);
+	if (!new_node) return -2;
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
 	
@@ -153,7 +158,7 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 
-	if (!hash || !key) return -1;
+	if (!hash || !key || !value) return -1;
 
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
@@ -172,14 +177,12 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 		return 1;
 	}
 
-	// node --> 
-	kvs_free(node->value);
-
-	char *kvalue = kvs_malloc(strlen(value) + 1);
+	size_t vlen = strlen(value);
+	char *kvalue = kvs_malloc(vlen + 1);
 	if (kvalue == NULL) return -2;
-	memset(kvalue, 0, strlen(value) + 1);
-	memcpy(kvalue, value, strlen(value));
+	memcpy(kvalue, value, vlen + 1);
 
+	kvs_free(node->value);
 	node->value = kvalue;
 	
 	return 0;
@@ -190,12 +193,12 @@ int kvs_hash_count(kvs_hash_t *hash) {
 }
 
 int kvs_hash_del(kvs_hash_t *hash, char *key) {
-	if (!hash || !key) return -2;
+	if (!hash || !key) return -1;
 
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
 	hashnode_t *head = hash->nodes[idx];
-	if (head == NULL) return -1; // noexist
+	if (head == NULL) return 1; // noexist
 	// head node
 	if (strcmp(head->key, key) == 0) {
 		hashnode_t *tmp = head->next;
@@ -219,7 +222,7 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 
 	if (cur->next == NULL) {
 		
-		return -1;
+		return 1;
 	}
 
 	hashnode_t *tmp = cur->next;

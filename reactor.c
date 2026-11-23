@@ -17,6 +17,8 @@
 #include "log.h"
 #include <arpa/inet.h>
 
+static msg_handler kvs_handler = NULL;
+
 
 #define CONNECTION_SIZE			4096   // 支持的最大 fd 值（redis-benchmark -c 并发连接数不要超过它）
 
