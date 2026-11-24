@@ -39,6 +39,37 @@ static int                g_last_load_mmap     = 1;
 static uint32_t           g_last_load_crc32    = 0;
 static unsigned long long g_last_load_records  = 0;
 
+/* 全量快照增量追加状态（纯末尾追加走 O(delta) 增量写+CRC合并；有任何删改或非 array 写入则触发全量压缩） */
+static int      g_snap_inc_fd        = -1;
+static int      g_snap_need_full     = 1;
+static int      g_snap_array_saved   = 0;
+static uint64_t g_snap_record_count  = 0;
+static uint64_t g_snap_payload_bytes = 0;
+static uint32_t g_snap_payload_crc32 = 0;
+static char    *g_snap_buf           = NULL;
+static size_t   g_snap_buf_cap       = 0;
+
+static void snap_reset_inc_state(int free_buf) {
+    if (g_snap_inc_fd >= 0) {
+        close(g_snap_inc_fd);
+        g_snap_inc_fd = -1;
+    }
+    g_snap_need_full     = 1;
+    g_snap_array_saved   = 0;
+    g_snap_record_count  = 0;
+    g_snap_payload_bytes = 0;
+    g_snap_payload_crc32 = 0;
+    if (free_buf) {
+        free(g_snap_buf);
+        g_snap_buf     = NULL;
+        g_snap_buf_cap = 0;
+    }
+}
+
+static inline void snap_mark_full_dirty(void) {
+    g_snap_need_full = 1;
+}
+
 void *kvs_malloc(size_t size) {
     return kvs_mem_alloc(size);
 }
@@ -299,37 +330,52 @@ typedef struct {
     int      err;
 } snap_builder_t;
 
-static int snap_buf_append(snap_builder_t *sb, const void *data, size_t n) {
+static int snap_buf_reserve(snap_builder_t *sb, size_t extra) {
     if (sb->err) return -1;
-    if (sb->len + n > sb->cap) {
-        size_t ncap = sb->cap ? sb->cap * 2 : (256 * 1024);
-        while (ncap < sb->len + n) ncap *= 2;
-        char *p = (char *)realloc(sb->buf, ncap);
-        if (!p) {
-            sb->err = 1;
-            return -1;
-        }
-        sb->buf = p;
-        sb->cap = ncap;
+    if (sb->len + extra <= sb->cap) return 0;
+    size_t ncap = sb->cap ? sb->cap * 2 : (256 * 1024);
+    while (ncap < sb->len + extra) ncap *= 2;
+    char *p = (char *)realloc(sb->buf, ncap);
+    if (!p) {
+        sb->err = 1;
+        return -1;
     }
+    sb->buf = p;
+    sb->cap = ncap;
+    return 0;
+}
+
+static int snap_append_bytes(snap_builder_t *sb, const void *data, size_t n) {
+    if (snap_buf_reserve(sb, n) < 0) return -1;
     memcpy(sb->buf + sb->len, data, n);
     sb->len += n;
     return 0;
 }
 
-static void snapshot_dataset_visit(const char *op, const char *key, const char *value, void *arg) {
-    snap_builder_t *sb = (snap_builder_t *)arg;
+static void snap_append_kv(snap_builder_t *sb, uint8_t engine_id, const char *key, const char *value) {
     if (sb->err || !key || !value) return;
+    size_t klen = strlen(key);
+    size_t vlen = strlen(value);
+    size_t need = sizeof(kvs_snap_record_hdr_t) + klen + vlen;
+    if (snap_buf_reserve(sb, need) < 0) return;
 
     kvs_snap_record_hdr_t rec;
-    rec.engine_id = (uint8_t)engine_id_from_op(op);
-    rec.key_len   = (uint32_t)strlen(key);
-    rec.val_len   = (uint32_t)strlen(value);
+    rec.engine_id = engine_id;
+    rec.key_len   = (uint32_t)klen;
+    rec.val_len   = (uint32_t)vlen;
 
-    if (snap_buf_append(sb, &rec, sizeof(rec)) < 0) return;
-    if (snap_buf_append(sb, key, rec.key_len) < 0) return;
-    if (snap_buf_append(sb, value, rec.val_len) < 0) return;
+    char *w = sb->buf + sb->len;
+    memcpy(w, &rec, sizeof(rec));
+    w += sizeof(rec);
+    memcpy(w, key, klen);
+    w += klen;
+    memcpy(w, value, vlen);
+    sb->len += need;
     sb->count++;
+}
+
+static void snapshot_dataset_visit(const char *op, const char *key, const char *value, void *arg) {
+    snap_append_kv((snap_builder_t *)arg, (uint8_t)engine_id_from_op(op), key, value);
 }
 
 static uint64_t get_epoch_ms(void) {
@@ -340,16 +386,103 @@ static uint64_t get_epoch_ms(void) {
 
 /*
  * 全量持久化：
- *   1. 遍历四大存储引擎组装结构化二进制数据集（Header + Records + Footer CRC32 校验值）
- *   2. 使用 io_uring (uring_write_file_all) 将数据集异步写入临时文件并 fsync
- *   3. 原子 rename 替换目标快照文件
+ *   1. 纯末尾追加且无删改/非 array 写入时：走增量追加快路径（只序列化新增 KV，Slice-by-8 续算 CRC + crc32_combine，io_uring 链表写尾/改头/fdatasync）
+ *   2. 其余情况或首次保存：遍历四大引擎组装结构化二进制数据集，io_uring 写临时文件后原子 rename 替换
  */
 int per_save_snapshot(void) {
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
 
+#if ENABLE_ARRAY
+    if (!g_snap_need_full && g_snap_inc_fd >= 0 && global_array.table &&
+        global_array.total >= g_snap_array_saved) {
+        struct stat st_path, st_fd;
+        uint64_t expected_sz = sizeof(kvs_snap_header_t) + g_snap_payload_bytes + sizeof(kvs_snap_footer_t);
+        if (stat(g_config.snapshot_file, &st_path) == 0 &&
+            fstat(g_snap_inc_fd, &st_fd) == 0 &&
+            st_path.st_ino == st_fd.st_ino &&
+            (uint64_t)st_fd.st_size == expected_sz) {
+            if (global_array.total == g_snap_array_saved) {
+                return 0;
+            }
+            snap_builder_t inc;
+            memset(&inc, 0, sizeof(inc));
+            inc.buf = g_snap_buf;
+            inc.cap = g_snap_buf_cap;
+            for (int i = g_snap_array_saved; i < global_array.total; i++) {
+                if (global_array.table[i].key && global_array.table[i].value) {
+                    snap_append_kv(&inc, 0, global_array.table[i].key, global_array.table[i].value);
+                }
+            }
+            g_snap_buf = inc.buf;
+            g_snap_buf_cap = inc.cap;
+            if (inc.err) {
+                LOG_ERROR("snapshot incremental buffer build failed");
+                return -1;
+            }
+            if (inc.count == 0) {
+                return 0;
+            }
+
+            size_t delta_payload_bytes = inc.len;
+            uint32_t new_payload_crc = kvs_crc32(g_snap_payload_crc32, inc.buf, delta_payload_bytes);
+
+            kvs_snap_header_t hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            memcpy(hdr.magic, KVS_SNAP_MAGIC, 4);
+            hdr.version       = KVS_SNAP_VERSION;
+            hdr.timestamp_ms  = get_epoch_ms();
+            hdr.record_count  = g_snap_record_count + inc.count;
+            hdr.payload_bytes = g_snap_payload_bytes + (uint64_t)delta_payload_bytes;
+            hdr.header_crc32  = kvs_crc32(0, &hdr, offsetof(kvs_snap_header_t, header_crc32));
+
+            uint32_t hdr_crc = kvs_crc32(0, &hdr, sizeof(hdr));
+            kvs_snap_footer_t ftr;
+            ftr.data_crc32 = kvs_crc32_combine(hdr_crc, new_payload_crc, (size_t)hdr.payload_bytes);
+            memcpy(ftr.end_magic, KVS_SNAP_END_MAGIC, 4);
+
+            if (snap_append_bytes(&inc, &ftr, sizeof(ftr)) < 0) {
+                g_snap_buf = inc.buf;
+                g_snap_buf_cap = inc.cap;
+                return -1;
+            }
+            g_snap_buf = inc.buf;
+            g_snap_buf_cap = inc.cap;
+
+            int used_uring = 0;
+            off_t tail_off = (off_t)(sizeof(hdr) + g_snap_payload_bytes);
+            if (uring_patch_snapshot_inc(g_snap_inc_fd, tail_off, inc.buf, inc.len,
+                                         &hdr, sizeof(hdr), 1, &used_uring) == 0) {
+                gettimeofday(&t1, NULL);
+                long elapsed_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000);
+
+                g_snap_array_saved   = global_array.total;
+                g_snap_record_count  = hdr.record_count;
+                g_snap_payload_bytes = hdr.payload_bytes;
+                g_snap_payload_crc32 = new_payload_crc;
+
+                g_last_snap_crc32   = ftr.data_crc32;
+                g_last_snap_records = hdr.record_count;
+                g_last_snap_bytes   = sizeof(hdr) + hdr.payload_bytes + sizeof(ftr);
+                g_last_snap_uring   = used_uring;
+
+                LOG_DEBUG("snapshot incremental append to %s (+%llu records, total=%llu, delta=%zu bytes, crc32=0x%08x, flush=%s) in %ld ms",
+                          g_config.snapshot_file, (unsigned long long)inc.count,
+                          (unsigned long long)hdr.record_count, delta_payload_bytes, ftr.data_crc32,
+                          used_uring ? "io_uring" : "pwrite_fallback", elapsed_ms);
+                return 0;
+            }
+        }
+        snap_reset_inc_state(0);
+    }
+#endif
+
+    snap_reset_inc_state(0);
+
     snap_builder_t sb;
     memset(&sb, 0, sizeof(sb));
+    sb.buf = g_snap_buf;
+    sb.cap = g_snap_buf_cap;
 
     size_t est = 0;
 #if ENABLE_ARRAY
@@ -365,30 +498,35 @@ int per_save_snapshot(void) {
         size_t max_bytes = 256ULL * 1024ULL * 1024ULL;
         size_t init_cap = (est <= (max_bytes - 4096) / 48) ? (est * 48 + 4096) : max_bytes;
         if (init_cap < 256 * 1024) init_cap = 256 * 1024;
-        char *pre = (char *)malloc(init_cap);
-        if (pre) {
-            sb.buf = pre;
-            sb.cap = init_cap;
+        if (init_cap > sb.cap) {
+            char *pre = (char *)realloc(sb.buf, init_cap);
+            if (pre) {
+                sb.buf = pre;
+                sb.cap = init_cap;
+            }
         }
     }
 
     /* 先预留文件头空间 */
     kvs_snap_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
-    if (snap_buf_append(&sb, &hdr, sizeof(hdr)) < 0) {
-        free(sb.buf);
+    if (snap_append_bytes(&sb, &hdr, sizeof(hdr)) < 0) {
+        g_snap_buf = sb.buf;
+        g_snap_buf_cap = sb.cap;
         return -1;
     }
 
     /* 收集全部数据集记录 */
     kvs_foreach(snapshot_dataset_visit, &sb);
+    g_snap_buf = sb.buf;
+    g_snap_buf_cap = sb.cap;
     if (sb.err) {
-        free(sb.buf);
         LOG_ERROR("snapshot build dataset buffer failed");
         return -1;
     }
 
     size_t payload_bytes = sb.len - sizeof(kvs_snap_header_t);
+    uint32_t payload_crc = kvs_crc32(0, sb.buf + sizeof(hdr), payload_bytes);
 
     /* 填充 Header 并计算 Header CRC32 */
     memcpy(hdr.magic, KVS_SNAP_MAGIC, 4);
@@ -399,21 +537,24 @@ int per_save_snapshot(void) {
     hdr.header_crc32  = kvs_crc32(0, &hdr, offsetof(kvs_snap_header_t, header_crc32));
     memcpy(sb.buf, &hdr, sizeof(hdr));
 
-    /* 计算整体数据集 CRC32 校验值并追加 Footer */
+    /* 通过 Header CRC + Payload CRC 组合生成整文件校验 Footer（与全量连续计算按位一致） */
+    uint32_t hdr_crc = kvs_crc32(0, &hdr, sizeof(hdr));
     kvs_snap_footer_t ftr;
-    ftr.data_crc32 = kvs_crc32(0, sb.buf, sb.len);
+    ftr.data_crc32 = kvs_crc32_combine(hdr_crc, payload_crc, payload_bytes);
     memcpy(ftr.end_magic, KVS_SNAP_END_MAGIC, 4);
-    if (snap_buf_append(&sb, &ftr, sizeof(ftr)) < 0) {
-        free(sb.buf);
+    if (snap_append_bytes(&sb, &ftr, sizeof(ftr)) < 0) {
+        g_snap_buf = sb.buf;
+        g_snap_buf_cap = sb.cap;
         return -1;
     }
+    g_snap_buf = sb.buf;
+    g_snap_buf_cap = sb.cap;
 
     char tmp_path[300];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_config.snapshot_file);
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         LOG_ERROR("open %s failed: %s", tmp_path, strerror(errno));
-        free(sb.buf);
         return -1;
     }
 
@@ -421,15 +562,26 @@ int per_save_snapshot(void) {
     if (uring_write_file_all(fd, sb.buf, sb.len, 1, &used_uring) != 0) {
         LOG_ERROR("io_uring write snapshot %s failed", tmp_path);
         close(fd);
-        free(sb.buf);
         return -1;
     }
     close(fd);
 
     if (rename(tmp_path, g_config.snapshot_file) != 0) {
         LOG_ERROR("rename %s -> %s failed: %s", tmp_path, g_config.snapshot_file, strerror(errno));
-        free(sb.buf);
         return -1;
+    }
+
+    g_snap_inc_fd = open(g_config.snapshot_file, O_RDWR);
+    if (g_snap_inc_fd >= 0) {
+#if ENABLE_ARRAY
+        g_snap_array_saved = global_array.total;
+#else
+        g_snap_array_saved = 0;
+#endif
+        g_snap_record_count  = sb.count;
+        g_snap_payload_bytes = (uint64_t)payload_bytes;
+        g_snap_payload_crc32 = payload_crc;
+        g_snap_need_full     = 0;
     }
 
     gettimeofday(&t1, NULL);
@@ -443,7 +595,6 @@ int per_save_snapshot(void) {
     LOG_INFO("snapshot saved to %s (format=dataset, records=%llu, bytes=%zu, crc32=0x%08x, flush=%s) in %ld ms",
              g_config.snapshot_file, (unsigned long long)sb.count, sb.len, ftr.data_crc32,
              used_uring ? "io_uring" : "pwrite_fallback", elapsed_ms);
-    free(sb.buf);
     return 0;
 }
 
@@ -451,6 +602,7 @@ int per_save_snapshot(void) {
  * 全量持久化加载（使用 mmap 内存映射 + CRC32 校验值验证）
  */
 int per_load_snapshot(void) {
+    snap_reset_inc_state(1);
     const char *path = g_config.snapshot_file;
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -868,6 +1020,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         if (readonly_reject(o)) return;
         int ret = kvs_array_upsert(&global_array, argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
+        if (ret != 0) snap_mark_full_dirty();
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
@@ -886,6 +1039,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         int ret = (e == 0) ? kvs_array_upsert(&global_array, argv[1], argv[2]) : g_engines[e].set(argv[1], argv[2]);
         if (ret == 1) ret = g_engines[e].mod(argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
+        if (e != 0 || ret != 0) snap_mark_full_dirty();
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
@@ -901,6 +1055,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         int ret = g_engines[e].del(argv[1]);
         if (ret == 1) return out_int(o, 0);
         if (ret < 0) return out_error(o, "ERR del failed");
+        snap_mark_full_dirty();
         propagate(cmd, argv[1], NULL);
         return out_int(o, 1);
     }
@@ -910,6 +1065,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         int ret = g_engines[e].mod(argv[1], argv[2]);
         if (ret == 1) return out_error(o, "ERR no such key");
         if (ret < 0) return out_error(o, "ERR mod failed");
+        snap_mark_full_dirty();
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
@@ -924,6 +1080,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         if (readonly_reject(o)) return;
         kvs_engine_t *eng = &g_engines[e];
         const char *single_op = engine_set_op_name(e);
+        snap_mark_full_dirty();
         for (int i = 1; i < argc; i += 2) {
             int ret = eng->set(argv[i], argv[i + 1]);
             if (ret == 1) ret = eng->mod(argv[i], argv[i + 1]);
@@ -1011,6 +1168,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
             if (strcasecmp(argv[1], "ALLOCATOR") == 0 && argc == 3) {
                 int m = kvs_mem_mode_from_string(argv[2]);
                 if (m < 0) return out_error(o, "ERR unknown allocator (use system/mempool/jemalloc)");
+                snap_reset_inc_state(1);
                 dest_kvengine();
                 kvs_mem_set_mode(m);
                 g_config.allocator = m;
@@ -1271,6 +1429,7 @@ static void handle_exit_signal(int signum) {
 }
 
 void kvs_flush_all(void) {
+    snap_reset_inc_state(1);
     dest_kvengine();
     kvs_mem_flush_reset();
     init_kvengine();
@@ -1279,6 +1438,8 @@ void kvs_flush_all(void) {
 static void kvs_shutdown(int signum) {
     LOG_INFO("received signal %d, shutting down", signum);
     pthread_mutex_lock(&g_data_lock);
+    snap_reset_inc_state(1);
+    uring_snap_close();
     if (g_config.role == KVS_ROLE_SLAVE) {
         /* 从机不写本地持久化文件 */
     } else {

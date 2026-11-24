@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define JOURNAL_FSYNC_ALWAYS    0
 #define JOURNAL_FSYNC_EVERYSEC  1
@@ -26,11 +27,17 @@ typedef struct {
     uint32_t           running_crc32;   /* 增量日志累计 CRC32 校验值 */
 } journal_stats_t;
 
-/* IEEE 802.3 标准 CRC32 校验算法 */
+/* IEEE 802.3 标准 CRC32 校验算法及分块合并 */
 uint32_t kvs_crc32(uint32_t crc, const void *buf, size_t len);
+uint32_t kvs_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2);
 
 /* 使用 io_uring 将整个内存缓冲区写入文件并可选 fsync（供全量持久化 Snapshot 落盘使用） */
 int  uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int *used_uring_out);
+/* 使用持久化 io_uring 链表提交增量尾部写入 + 头部更新 + fsync */
+int  uring_patch_snapshot_inc(int fd, off_t tail_off, const void *tail_buf, size_t tail_len,
+                              const void *hdr_buf, size_t hdr_len, int do_fsync, int *used_uring_out);
+/* 释放全量快照复用的 io_uring 实例 */
+void uring_snap_close(void);
 
 /* 打开 journal 文件（启动时 journal 回放完成之后调用） */
 int  journal_open(const char *path, int fsync_policy);

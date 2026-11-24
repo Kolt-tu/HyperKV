@@ -18,8 +18,8 @@
 #define J_TAG_WRITE  1
 #define J_TAG_FSYNC  2
 
-/* ---------------- IEEE 802.3 CRC32 实现 ---------------- */
-static uint32_t g_crc32_tab[256];
+/* ---------------- IEEE 802.3 CRC32 (Slice-by-8 + GF(2) 合并) ---------------- */
+static uint32_t g_crc32_tab[8][256];
 static int      g_crc32_inited = 0;
 
 static void crc32_init_table(void) {
@@ -28,7 +28,14 @@ static void crc32_init_table(void) {
         for (int j = 0; j < 8; j++) {
             c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
         }
-        g_crc32_tab[i] = c;
+        g_crc32_tab[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = g_crc32_tab[0][i];
+        for (int k = 1; k < 8; k++) {
+            c = g_crc32_tab[0][c & 0xFF] ^ (c >> 8);
+            g_crc32_tab[k][i] = c;
+        }
     }
     g_crc32_inited = 1;
 }
@@ -37,20 +44,113 @@ uint32_t kvs_crc32(uint32_t crc, const void *buf, size_t len) {
     if (!g_crc32_inited) crc32_init_table();
     const uint8_t *p = (const uint8_t *)buf;
     crc = ~crc;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (len >= 8) {
+        uint32_t one, two;
+        memcpy(&one, p, 4);
+        memcpy(&two, p + 4, 4);
+        one ^= crc;
+        crc = g_crc32_tab[7][one & 0xFF] ^
+              g_crc32_tab[6][(one >> 8) & 0xFF] ^
+              g_crc32_tab[5][(one >> 16) & 0xFF] ^
+              g_crc32_tab[4][(one >> 24) & 0xFF] ^
+              g_crc32_tab[3][two & 0xFF] ^
+              g_crc32_tab[2][(two >> 8) & 0xFF] ^
+              g_crc32_tab[1][(two >> 16) & 0xFF] ^
+              g_crc32_tab[0][(two >> 24) & 0xFF];
+        p += 8;
+        len -= 8;
+    }
+#endif
     for (size_t i = 0; i < len; i++) {
-        crc = g_crc32_tab[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+        crc = g_crc32_tab[0][(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     }
     return ~crc;
 }
 
-/* ---------------- 通用 io_uring 文件落盘接口（供 Snapshot 全量持久化使用） ---------------- */
+static uint32_t gf2_matrix_times(const uint32_t *mat, uint32_t vec) {
+    uint32_t sum = 0;
+    while (vec) {
+        if (vec & 1) sum ^= *mat;
+        vec >>= 1;
+        mat++;
+    }
+    return sum;
+}
+
+static void gf2_matrix_square(uint32_t *square, const uint32_t *mat) {
+    for (int n = 0; n < 32; n++) {
+        square[n] = gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+uint32_t kvs_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2) {
+    if (len2 == 0) return crc1;
+    uint32_t odd[32], even[32];
+    odd[0] = 0xEDB88320u;
+    uint32_t row = 1;
+    for (int n = 1; n < 32; n++) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(even, odd);
+    gf2_matrix_square(odd, even);
+    do {
+        gf2_matrix_square(even, odd);
+        if (len2 & 1) crc1 = gf2_matrix_times(even, crc1);
+        len2 >>= 1;
+        if (len2 == 0) break;
+        gf2_matrix_square(odd, even);
+        if (len2 & 1) crc1 = gf2_matrix_times(odd, crc1);
+        len2 >>= 1;
+    } while (len2 != 0);
+    crc1 ^= crc2;
+    return crc1;
+}
+
+/* ---------------- 通用 io_uring 文件落盘接口（供 Snapshot 全量/增量持久化复用） ---------------- */
+static struct io_uring g_snap_ring;
+static int g_snap_ring_state = 0; /* 0=未初始化, 1=可用, -1=降级 pwrite */
+
+static int snap_ring_acquire(void) {
+    if (g_snap_ring_state == 1) return 0;
+    if (g_snap_ring_state < 0) return -1;
+    int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &g_snap_ring, 0);
+    if (ret == 0) {
+        g_snap_ring_state = 1;
+        return 0;
+    }
+    g_snap_ring_state = -1;
+    return -1;
+}
+
+void uring_snap_close(void) {
+    if (g_snap_ring_state == 1) {
+        io_uring_queue_exit(&g_snap_ring);
+    }
+    g_snap_ring_state = 0;
+}
+
+static int sync_pwrite_all(int fd, const void *buf, size_t len, off_t base_off) {
+    const char *p = (const char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, p + done, len - done, base_off + (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 int uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int *used_uring_out) {
     if (used_uring_out) *used_uring_out = 0;
     if (fd < 0) return -1;
 
-    struct io_uring ring;
-    int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &ring, 0);
-    if (ret == 0) {
+    if (snap_ring_acquire() == 0) {
         if (used_uring_out) *used_uring_out = 1;
         const char *p = (const char *)buf;
         size_t done = 0;
@@ -58,65 +158,131 @@ int uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int 
             size_t chunk = len - done;
             if (chunk > (4 * 1024 * 1024)) chunk = 4 * 1024 * 1024;
             struct iovec iov = { .iov_base = (void *)(p + done), .iov_len = chunk };
-            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&g_snap_ring);
             if (!sqe) {
-                io_uring_submit(&ring);
-                sqe = io_uring_get_sqe(&ring);
+                io_uring_submit(&g_snap_ring);
+                sqe = io_uring_get_sqe(&g_snap_ring);
             }
+            if (!sqe) goto fallback_reset;
             io_uring_prep_writev(sqe, fd, &iov, 1, (off_t)done);
             io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_WRITE);
-            io_uring_submit(&ring);
+            io_uring_submit(&g_snap_ring);
 
             struct io_uring_cqe *cqe = NULL;
-            int wret = io_uring_wait_cqe(&ring, &cqe);
-            if (wret < 0 || !cqe || cqe->res < 0) {
-                if (cqe) io_uring_cqe_seen(&ring, cqe);
-                io_uring_queue_exit(&ring);
-                goto sync_fallback;
+            int wret = io_uring_wait_cqe(&g_snap_ring, &cqe);
+            if (wret < 0 || !cqe || cqe->res <= 0) {
+                if (wret == 0 && cqe) io_uring_cqe_seen(&g_snap_ring, cqe);
+                goto fallback_reset;
             }
             int written = cqe->res;
-            io_uring_cqe_seen(&ring, cqe);
-            if (written <= 0) {
-                io_uring_queue_exit(&ring);
-                goto sync_fallback;
-            }
+            io_uring_cqe_seen(&g_snap_ring, cqe);
             done += (size_t)written;
         }
 
         if (do_fsync) {
-            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&g_snap_ring);
             if (!sqe) {
-                io_uring_submit(&ring);
-                sqe = io_uring_get_sqe(&ring);
+                io_uring_submit(&g_snap_ring);
+                sqe = io_uring_get_sqe(&g_snap_ring);
             }
+            if (!sqe) goto fallback_fsync;
             io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC);
             io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_FSYNC);
-            io_uring_submit(&ring);
+            io_uring_submit(&g_snap_ring);
 
             struct io_uring_cqe *cqe = NULL;
-            if (io_uring_wait_cqe(&ring, &cqe) == 0 && cqe) {
-                io_uring_cqe_seen(&ring, cqe);
+            if (io_uring_wait_cqe(&g_snap_ring, &cqe) == 0 && cqe) {
+                int fres = cqe->res;
+                io_uring_cqe_seen(&g_snap_ring, cqe);
+                if (fres < 0) fdatasync(fd);
+            } else {
+                goto fallback_fsync;
             }
         }
-        io_uring_queue_exit(&ring);
         return 0;
     }
+    goto sync_fallback;
+
+fallback_fsync:
+    uring_snap_close();
+    g_snap_ring_state = -1;
+    if (fdatasync(fd) < 0) return -1;
+    return 0;
+
+fallback_reset:
+    uring_snap_close();
+    g_snap_ring_state = -1;
 
 sync_fallback:
     if (used_uring_out) *used_uring_out = 0;
-    {
-        const char *p = (const char *)buf;
-        size_t done = 0;
-        while (done < len) {
-            ssize_t n = pwrite(fd, p + done, len - done, (off_t)done);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                return -1;
+    if (sync_pwrite_all(fd, buf, len, 0) < 0) return -1;
+    if (do_fsync && fdatasync(fd) < 0) return -1;
+    return 0;
+}
+
+int uring_patch_snapshot_inc(int fd, off_t tail_off, const void *tail_buf, size_t tail_len,
+                             const void *hdr_buf, size_t hdr_len, int do_fsync, int *used_uring_out) {
+    if (used_uring_out) *used_uring_out = 0;
+    if (fd < 0 || !tail_buf || !hdr_buf) return -1;
+
+    if (tail_len <= (4 * 1024 * 1024) && snap_ring_acquire() == 0) {
+        struct io_uring_sqe *sqe1 = io_uring_get_sqe(&g_snap_ring);
+        struct io_uring_sqe *sqe2 = io_uring_get_sqe(&g_snap_ring);
+        struct io_uring_sqe *sqe3 = do_fsync ? io_uring_get_sqe(&g_snap_ring) : NULL;
+        if (sqe1 && sqe2 && (!do_fsync || sqe3)) {
+            struct iovec iov1 = { .iov_base = (void *)tail_buf, .iov_len = tail_len };
+            struct iovec iov2 = { .iov_base = (void *)hdr_buf,  .iov_len = hdr_len  };
+
+            io_uring_prep_writev(sqe1, fd, &iov1, 1, tail_off);
+            sqe1->flags |= IOSQE_IO_LINK;
+            io_uring_sqe_set_data(sqe1, (void *)(uintptr_t)1);
+
+            io_uring_prep_writev(sqe2, fd, &iov2, 1, 0);
+            if (do_fsync) sqe2->flags |= IOSQE_IO_LINK;
+            io_uring_sqe_set_data(sqe2, (void *)(uintptr_t)2);
+
+            int nops = 2;
+            if (do_fsync) {
+                io_uring_prep_fsync(sqe3, fd, IORING_FSYNC_DATASYNC);
+                io_uring_sqe_set_data(sqe3, (void *)(uintptr_t)3);
+                nops = 3;
             }
-            done += (size_t)n;
+
+            io_uring_submit(&g_snap_ring);
+
+            int ok = 1;
+            int wait_err = 0;
+            for (int i = 0; i < nops; i++) {
+                struct io_uring_cqe *cqe = NULL;
+                int wret = io_uring_wait_cqe(&g_snap_ring, &cqe);
+                if (wret < 0 || !cqe) {
+                    wait_err = 1;
+                    ok = 0;
+                    break;
+                }
+                uintptr_t tag = (uintptr_t)io_uring_cqe_get_data(cqe);
+                int res = cqe->res;
+                io_uring_cqe_seen(&g_snap_ring, cqe);
+                if (tag == 1 && res != (int)tail_len) ok = 0;
+                else if (tag == 2 && res != (int)hdr_len) ok = 0;
+                else if (tag == 3 && res < 0) ok = 0;
+            }
+            if (wait_err) {
+                uring_snap_close();
+                g_snap_ring_state = -1;
+            }
+            if (ok) {
+                if (used_uring_out) *used_uring_out = 1;
+                return 0;
+            }
+            /* 短写或取消时以同步方式安全补齐并 fsync */
         }
-        if (do_fsync) fdatasync(fd);
     }
+
+    if (used_uring_out) *used_uring_out = 0;
+    if (sync_pwrite_all(fd, tail_buf, tail_len, tail_off) < 0) return -1;
+    if (sync_pwrite_all(fd, hdr_buf, hdr_len, 0) < 0) return -1;
+    if (do_fsync && fdatasync(fd) < 0) return -1;
     return 0;
 }
 

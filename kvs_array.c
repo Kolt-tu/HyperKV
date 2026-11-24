@@ -111,9 +111,11 @@ static int array_expand(kvs_array_t *elm) {
     return 0;
 }
 
-static int array_insert_new_slot(kvs_array_t *elm, const char *key, const char *value, size_t vlen, int bucket) {
+static int array_insert_new_slot(kvs_array_t *elm, const char *key, const char *value, size_t vlen, int bucket, int *out_reused) {
     int target_slot = -1;
-    if (g_array_free_top > 0) {
+    int reused = (g_array_free_top > 0) ? 1 : 0;
+    if (out_reused) *out_reused = reused;
+    if (reused) {
         target_slot = g_array_free_stk[--g_array_free_top];
     } else {
         int cap = elm->capacity > 0 ? elm->capacity : KVS_ARRAY_SIZE;
@@ -225,7 +227,7 @@ int kvs_array_set(kvs_array_t *elm, char *key, char *value) {
     int exist_slot = array_find_slot(elm, key, &bucket);
     if (exist_slot >= 0) return 1;
 
-    return array_insert_new_slot(elm, key, value, strlen(value), bucket);
+    return array_insert_new_slot(elm, key, value, strlen(value), bucket, NULL);
 }
 
 char *kvs_array_get(kvs_array_t *elm, char *key) {
@@ -292,15 +294,18 @@ int kvs_array_upsert(kvs_array_t *elm, char *key, char *value) {
         char *oldv = elm->table[exist_slot].value;
         if (oldv && strlen(oldv) >= vlen) {
             memcpy(oldv, value, vlen + 1);
-            return 0;
+            return 2;
         }
         char *kvalue = (char *)kvs_malloc(vlen + 1);
         if (kvalue == NULL) return -2;
         memcpy(kvalue, value, vlen + 1);
         kvs_free(oldv);
         elm->table[exist_slot].value = kvalue;
-        return 0;
+        return 2;
     }
 
-    return array_insert_new_slot(elm, key, value, vlen, bucket);
+    int reused = 0;
+    int rc = array_insert_new_slot(elm, key, value, vlen, bucket, &reused);
+    if (rc < 0) return rc;
+    return reused ? 2 : 0;
 }
