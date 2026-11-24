@@ -50,6 +50,7 @@ static char    *g_snap_buf           = NULL;
 static size_t   g_snap_buf_cap       = 0;
 
 static void snap_reset_inc_state(int free_buf) {
+    uring_snap_drain(1);
     if (g_snap_inc_fd >= 0) {
         close(g_snap_inc_fd);
         g_snap_inc_fd = -1;
@@ -403,6 +404,7 @@ int per_save_snapshot(void) {
             st_path.st_ino == st_fd.st_ino &&
             (uint64_t)st_fd.st_size == expected_sz) {
             if (global_array.total == g_snap_array_saved) {
+                uring_snap_drain(0);
                 return 0;
             }
             snap_builder_t inc;
@@ -469,7 +471,7 @@ int per_save_snapshot(void) {
                 LOG_DEBUG("snapshot incremental append to %s (+%llu records, total=%llu, delta=%zu bytes, crc32=0x%08x, flush=%s) in %ld ms",
                           g_config.snapshot_file, (unsigned long long)inc.count,
                           (unsigned long long)hdr.record_count, delta_payload_bytes, ftr.data_crc32,
-                          used_uring ? "io_uring" : "pwrite_fallback", elapsed_ms);
+                          used_uring ? "io_uring_async_fsync" : "pwrite_fallback", elapsed_ms);
                 return 0;
             }
         }
@@ -1020,7 +1022,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         if (readonly_reject(o)) return;
         int ret = kvs_array_upsert(&global_array, argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
-        if (ret != 0) snap_mark_full_dirty();
+        if (ret == 2) snap_mark_full_dirty();
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }
@@ -1039,7 +1041,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         int ret = (e == 0) ? kvs_array_upsert(&global_array, argv[1], argv[2]) : g_engines[e].set(argv[1], argv[2]);
         if (ret == 1) ret = g_engines[e].mod(argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
-        if (e != 0 || ret != 0) snap_mark_full_dirty();
+        if (e != 0 || ret == 2) snap_mark_full_dirty();
         propagate(cmd, argv[1], argv[2]);
         return out_status(o, "OK");
     }

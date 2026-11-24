@@ -292,9 +292,15 @@ int kvs_array_upsert(kvs_array_t *elm, char *key, char *value) {
 
     if (exist_slot >= 0) {
         char *oldv = elm->table[exist_slot].value;
-        if (oldv && strlen(oldv) >= vlen) {
-            memcpy(oldv, value, vlen + 1);
-            return 2;
+        if (oldv) {
+            size_t old_len = strlen(oldv);
+            if (old_len == vlen && memcmp(oldv, value, vlen) == 0) {
+                return 3; /* 值未变化，不触发快照标脏 */
+            }
+            if (old_len >= vlen) {
+                memcpy(oldv, value, vlen + 1);
+                return 2;
+            }
         }
         char *kvalue = (char *)kvs_malloc(vlen + 1);
         if (kvalue == NULL) return -2;

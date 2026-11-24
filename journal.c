@@ -111,6 +111,8 @@ uint32_t kvs_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2) {
 /* ---------------- 通用 io_uring 文件落盘接口（供 Snapshot 全量/增量持久化复用） ---------------- */
 static struct io_uring g_snap_ring;
 static int g_snap_ring_state = 0; /* 0=未初始化, 1=可用, -1=降级 pwrite */
+static int g_snap_fsync_inflight = 0;
+#define SNAP_MAX_INFLIGHT_FSYNC 8
 
 static int snap_ring_acquire(void) {
     if (g_snap_ring_state == 1) return 0;
@@ -124,10 +126,52 @@ static int snap_ring_acquire(void) {
     return -1;
 }
 
+static int uring_snap_wait_one(void) {
+    if (g_snap_ring_state != 1 || g_snap_fsync_inflight <= 0) return 0;
+    struct io_uring_cqe *cqe = NULL;
+    int wret;
+    do {
+        wret = io_uring_wait_cqe(&g_snap_ring, &cqe);
+    } while (wret == -EINTR);
+    if (wret < 0 || !cqe) {
+        io_uring_queue_exit(&g_snap_ring);
+        g_snap_ring_state = -1;
+        g_snap_fsync_inflight = 0;
+        return -1;
+    }
+    if (cqe->res < 0 && cqe->res != -ECANCELED) {
+        LOG_ERROR("snapshot async fsync failed: %s", strerror(-cqe->res));
+    }
+    if (g_snap_fsync_inflight > 0) g_snap_fsync_inflight--;
+    io_uring_cqe_seen(&g_snap_ring, cqe);
+    return 0;
+}
+
+void uring_snap_drain(int wait) {
+    if (g_snap_ring_state != 1 || g_snap_fsync_inflight <= 0) return;
+    struct io_uring_cqe *cqe = NULL;
+    while (io_uring_peek_cqe(&g_snap_ring, &cqe) == 0) {
+        if (cqe->res < 0 && cqe->res != -ECANCELED) {
+            LOG_ERROR("snapshot async fsync failed: %s", strerror(-cqe->res));
+        }
+        if (g_snap_fsync_inflight > 0) g_snap_fsync_inflight--;
+        io_uring_cqe_seen(&g_snap_ring, cqe);
+    }
+    if (wait) {
+        while (g_snap_fsync_inflight > 0 && g_snap_ring_state == 1) {
+            if (uring_snap_wait_one() < 0) break;
+        }
+    }
+}
+
 void uring_snap_close(void) {
     if (g_snap_ring_state == 1) {
-        io_uring_queue_exit(&g_snap_ring);
+        uring_snap_drain(1);
+        if (g_snap_ring_state == 1) {
+            io_uring_queue_exit(&g_snap_ring);
+        }
     }
+    g_snap_fsync_inflight = 0;
     g_snap_ring_state = 0;
 }
 
@@ -151,6 +195,8 @@ int uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int 
     if (fd < 0) return -1;
 
     if (snap_ring_acquire() == 0) {
+        uring_snap_drain(1);
+        if (g_snap_ring_state != 1) goto sync_fallback;
         if (used_uring_out) *used_uring_out = 1;
         const char *p = (const char *)buf;
         size_t done = 0;
@@ -225,64 +271,40 @@ int uring_patch_snapshot_inc(int fd, off_t tail_off, const void *tail_buf, size_
     if (used_uring_out) *used_uring_out = 0;
     if (fd < 0 || !tail_buf || !hdr_buf) return -1;
 
-    if (tail_len <= (4 * 1024 * 1024) && snap_ring_acquire() == 0) {
-        struct io_uring_sqe *sqe1 = io_uring_get_sqe(&g_snap_ring);
-        struct io_uring_sqe *sqe2 = io_uring_get_sqe(&g_snap_ring);
-        struct io_uring_sqe *sqe3 = do_fsync ? io_uring_get_sqe(&g_snap_ring) : NULL;
-        if (sqe1 && sqe2 && (!do_fsync || sqe3)) {
-            struct iovec iov1 = { .iov_base = (void *)tail_buf, .iov_len = tail_len };
-            struct iovec iov2 = { .iov_base = (void *)hdr_buf,  .iov_len = hdr_len  };
+    /* 先将增量尾部与新头部写入内核页缓存，保证回 +OK 前崩溃重启立即可见且不丢数据 */
+    if (sync_pwrite_all(fd, tail_buf, tail_len, tail_off) < 0) return -1;
+    if (sync_pwrite_all(fd, hdr_buf, hdr_len, 0) < 0) return -1;
 
-            io_uring_prep_writev(sqe1, fd, &iov1, 1, tail_off);
-            sqe1->flags |= IOSQE_IO_LINK;
-            io_uring_sqe_set_data(sqe1, (void *)(uintptr_t)1);
+    if (!do_fsync) return 0;
 
-            io_uring_prep_writev(sqe2, fd, &iov2, 1, 0);
-            if (do_fsync) sqe2->flags |= IOSQE_IO_LINK;
-            io_uring_sqe_set_data(sqe2, (void *)(uintptr_t)2);
-
-            int nops = 2;
-            if (do_fsync) {
-                io_uring_prep_fsync(sqe3, fd, IORING_FSYNC_DATASYNC);
-                io_uring_sqe_set_data(sqe3, (void *)(uintptr_t)3);
-                nops = 3;
+    if (snap_ring_acquire() == 0) {
+        uring_snap_drain(0);
+        while (g_snap_fsync_inflight >= SNAP_MAX_INFLIGHT_FSYNC && g_snap_ring_state == 1) {
+            if (uring_snap_wait_one() < 0) break;
+        }
+        if (g_snap_ring_state == 1) {
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&g_snap_ring);
+            if (!sqe) {
+                uring_snap_drain(1);
+                if (g_snap_ring_state == 1) sqe = io_uring_get_sqe(&g_snap_ring);
             }
-
-            io_uring_submit(&g_snap_ring);
-
-            int ok = 1;
-            int wait_err = 0;
-            for (int i = 0; i < nops; i++) {
-                struct io_uring_cqe *cqe = NULL;
-                int wret = io_uring_wait_cqe(&g_snap_ring, &cqe);
-                if (wret < 0 || !cqe) {
-                    wait_err = 1;
-                    ok = 0;
-                    break;
+            if (sqe) {
+                io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC);
+                io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_FSYNC);
+                int sret = io_uring_submit(&g_snap_ring);
+                if (sret >= 0) {
+                    g_snap_fsync_inflight++;
+                    if (used_uring_out) *used_uring_out = 1;
+                    return 0;
                 }
-                uintptr_t tag = (uintptr_t)io_uring_cqe_get_data(cqe);
-                int res = cqe->res;
-                io_uring_cqe_seen(&g_snap_ring, cqe);
-                if (tag == 1 && res != (int)tail_len) ok = 0;
-                else if (tag == 2 && res != (int)hdr_len) ok = 0;
-                else if (tag == 3 && res < 0) ok = 0;
-            }
-            if (wait_err) {
                 uring_snap_close();
                 g_snap_ring_state = -1;
             }
-            if (ok) {
-                if (used_uring_out) *used_uring_out = 1;
-                return 0;
-            }
-            /* 短写或取消时以同步方式安全补齐并 fsync */
         }
     }
 
     if (used_uring_out) *used_uring_out = 0;
-    if (sync_pwrite_all(fd, tail_buf, tail_len, tail_off) < 0) return -1;
-    if (sync_pwrite_all(fd, hdr_buf, hdr_len, 0) < 0) return -1;
-    if (do_fsync && fdatasync(fd) < 0) return -1;
+    if (fdatasync(fd) < 0) return -1;
     return 0;
 }
 

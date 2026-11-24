@@ -33,9 +33,11 @@ uint32_t kvs_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2);
 
 /* 使用 io_uring 将整个内存缓冲区写入文件并可选 fsync（供全量持久化 Snapshot 落盘使用） */
 int  uring_write_file_all(int fd, const void *buf, size_t len, int do_fsync, int *used_uring_out);
-/* 使用持久化 io_uring 链表提交增量尾部写入 + 头部更新 + fsync */
+/* 将增量尾部与新头部写入内核页缓存，并通过持久化 io_uring 异步提交 IORING_FSYNC_DATASYNC 流水线 */
 int  uring_patch_snapshot_inc(int fd, off_t tail_off, const void *tail_buf, size_t tail_len,
                               const void *hdr_buf, size_t hdr_len, int do_fsync, int *used_uring_out);
+/* 排空快照异步 fsync 完成队列（wait=1 时阻塞等全部完成，wait=0 时非阻塞收割） */
+void uring_snap_drain(int wait);
 /* 释放全量快照复用的 io_uring 实例 */
 void uring_snap_close(void);
 
