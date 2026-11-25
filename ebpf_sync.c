@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -26,9 +27,11 @@
 #define DEFAULT_SLAVE_IP    "192.168.127.129"
 #define DEFAULT_SLAVE_PORT  2000
 #define DEFAULT_IFACE       "any"
-#define BUFFER_SIZE         65536
-#define EBPF_FLUSH_BATCH_BYTES 32768
-#define EBPF_FLUSH_MAX_DELAY_MS 5
+#define BUFFER_SIZE             65536
+#define EBPF_FLUSH_BATCH_BYTES  65536
+#define EBPF_FLUSH_MAX_DELAY_MS 20
+#define EBPF_COALESCE_US        8000
+#define EBPF_RECV_BATCH         64
 
 static long long ebpf_now_ms(void) {
     struct timespec ts;
@@ -71,55 +74,63 @@ static void sync_buf_append(const char *data, size_t len) {
     g_sync_buf_len += len;
 }
 
-// BPF 加载包装函数
+// BPF 加载包装函数（内核态直滤 PACKET_OUTGOING、非 IPv4/TCP、非目标端口及纯 TCP ACK 等 0 载荷控制包）
 static int load_ebpf_filter(int target_port) {
     char log_buf[8192];
     memset(log_buf, 0, sizeof(log_buf));
 
-    // 动态构建 eBPF 指令集，精准过滤目标 TCP 端口
     struct bpf_insn insns[] = {
-        // 0: r6 = r1 (保存上下文 skb 指针)
+        // 0: r6 = r1 (保存上下文 __sk_buff 指针)
         { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6, .src_reg = BPF_REG_1 },
-        // 1: r0 = *(u16 *)skb[12] (读取以太网协议类型)
+        // 1: r0 = skb->pkt_type
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = (int16_t)offsetof(struct __sk_buff, pkt_type) },
+        // 2: if r0 == PACKET_OUTGOING goto drop (24)
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 21, .imm = PACKET_OUTGOING },
+        // 3: r0 = *(u16 *)skb[12] (以太网类型)
         { .code = BPF_LD | BPF_ABS | BPF_H, .imm = 12 },
-        // 2: if r0 != 0x0800 (IPv4) goto drop
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = 0x0800 },
-        // 3: r0 = 0 (丢弃)
-        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
-        // 4: exit
-        { .code = BPF_JMP | BPF_EXIT },
-
-        // 5: r0 = *(u8 *)skb[23] (读取 IP 协议类型)
+        // 4: if r0 != 0x0800 (IPv4) goto drop (24)
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 19, .imm = 0x0800 },
+        // 5: r0 = *(u8 *)skb[23] (IP 协议号)
         { .code = BPF_LD | BPF_ABS | BPF_B, .imm = 23 },
-        // 6: if r0 != 6 (TCP) goto drop
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = IPPROTO_TCP },
-        // 7: r0 = 0 (丢弃)
-        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
-        // 8: exit
-        { .code = BPF_JMP | BPF_EXIT },
-
-        // 9: r0 = *(u8 *)skb[14] (读取 IP 首部长度 IHL 字节)
+        // 6: if r0 != IPPROTO_TCP goto drop (24)
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 17, .imm = IPPROTO_TCP },
+        // 7: r0 = *(u16 *)skb[16] (IP 总长度 tot_len)
+        { .code = BPF_LD | BPF_ABS | BPF_H, .imm = 16 },
+        // 8: r8 = r0
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_8, .src_reg = BPF_REG_0 },
+        // 9: r0 = *(u8 *)skb[14] (IP IHL)
         { .code = BPF_LD | BPF_ABS | BPF_B, .imm = 14 },
-        // 10: r0 &= 0x0F (取低4位)
+        // 10: r0 &= 0x0F
         { .code = BPF_ALU64 | BPF_AND | BPF_K, .dst_reg = BPF_REG_0, .imm = 0x0F },
-        // 11: r0 <<= 2 (乘以 4 得到 IP 首部实际字节长度)
+        // 11: r0 <<= 2 (ip_hdr_len)
         { .code = BPF_ALU64 | BPF_LSH | BPF_K, .dst_reg = BPF_REG_0, .imm = 2 },
-        // 12: r0 += 14 (加上以太网首部 14 字节)
+        // 12: r9 = r0 (保存 ip_hdr_len)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_9, .src_reg = BPF_REG_0 },
+        // 13: r0 += 14
         { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_0, .imm = 14 },
-        // 13: r7 = r0 (r7 保存 TCP 首部起始绝对偏移)
+        // 14: r7 = r0 (TCP 首部起始偏移)
         { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_7, .src_reg = BPF_REG_0 },
-        // 14: 读取 TCP 目的端口: *(u16 *)skb[r7 + 2]
+        // 15: r0 = *(u16 *)skb[r7 + 2] (TCP 目的端口)
         { .code = BPF_LD | BPF_IND | BPF_H, .src_reg = BPF_REG_7, .imm = 2 },
-        // 15: if r0 == target_port goto accept
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = target_port },
-        // 16: r0 = 0 (丢弃)
-        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
-        // 17: exit
-        { .code = BPF_JMP | BPF_EXIT },
-
-        // 18: r0 = 0xFFFF (接收报文完整内容)
+        // 16: if r0 != target_port goto drop (24)
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 7, .imm = target_port },
+        // 17: r0 = *(u8 *)skb[r7 + 12] (TCP data offset 字节)
+        { .code = BPF_LD | BPF_IND | BPF_B, .src_reg = BPF_REG_7, .imm = 12 },
+        // 18: r0 >>= 4
+        { .code = BPF_ALU64 | BPF_RSH | BPF_K, .dst_reg = BPF_REG_0, .imm = 4 },
+        // 19: r0 <<= 2 (tcp_hdr_len)
+        { .code = BPF_ALU64 | BPF_LSH | BPF_K, .dst_reg = BPF_REG_0, .imm = 2 },
+        // 20: r0 += r9 (ip_hdr_len + tcp_hdr_len)
+        { .code = BPF_ALU64 | BPF_ADD | BPF_X, .dst_reg = BPF_REG_0, .src_reg = BPF_REG_9 },
+        // 21: if ip_tot_len <= ip_hdr_len + tcp_hdr_len goto drop (24, 过滤纯 ACK / SYN / FIN)
+        { .code = BPF_JMP | BPF_JLE | BPF_X, .dst_reg = BPF_REG_8, .src_reg = BPF_REG_0, .off = 2 },
+        // 22: r0 = 0xFFFF (仅含载荷的业务包进入用户态)
         { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0xFFFF },
-        // 19: exit
+        // 23: exit
+        { .code = BPF_JMP | BPF_EXIT },
+        // 24: r0 = 0 (内核直接丢弃)
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
+        // 25: exit
         { .code = BPF_JMP | BPF_EXIT }
     };
 
@@ -408,136 +419,191 @@ int main(int argc, char *argv[]) {
     printf("\033[1;36m================================================================================\033[0m\n");
     printf("\033[1;37m[READY] Listening for Master write traffic and sync state in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
 
-    unsigned char buffer[BUFFER_SIZE];
-    char out_batch[65536];
+    size_t out_cap = EBPF_FLUSH_BATCH_BYTES * 2;
+    unsigned char *pkt_bufs = (unsigned char *)malloc((size_t)EBPF_RECV_BATCH * BUFFER_SIZE);
+    char *out_batch = (char *)malloc(out_cap);
+    if (!pkt_bufs || !out_batch) {
+        fprintf(stderr, "[FATAL] out of memory in ebpf_sync\n");
+        free(pkt_bufs);
+        free(out_batch);
+        close(raw_sock);
+        close(bpf_fd);
+        return 1;
+    }
+    struct mmsghdr msgs[EBPF_RECV_BATCH];
+    struct iovec iovs[EBPF_RECV_BATCH];
+    struct sockaddr_ll from_addrs[EBPF_RECV_BATCH];
+    memset(msgs, 0, sizeof(msgs));
+    for (int m = 0; m < EBPF_RECV_BATCH; m++) {
+        iovs[m].iov_base = pkt_bufs + (size_t)m * BUFFER_SIZE;
+        iovs[m].iov_len  = BUFFER_SIZE;
+        msgs[m].msg_hdr.msg_iov     = &iovs[m];
+        msgs[m].msg_hdr.msg_iovlen  = 1;
+        msgs[m].msg_hdr.msg_name    = &from_addrs[m];
+        msgs[m].msg_hdr.msg_namelen = sizeof(struct sockaddr_ll);
+    }
+
     size_t out_len = 0;
     long long last_flush_ms = ebpf_now_ms();
+    int active_burst = 0;
 
     while (g_running) {
-        fd_set rset;
-        FD_ZERO(&rset);
-        FD_SET(raw_sock, &rset);
-        struct timeval tv = out_len > 0
-            ? (struct timeval){ .tv_sec = 0, .tv_usec = 5000 }
-            : (struct timeval){ .tv_sec = 0, .tv_usec = 200000 };
-        int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
-        if (nready == 0) {
-            if (out_len > 0) {
-                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                out_len = 0;
-                last_flush_ms = ebpf_now_ms();
-            }
-            continue;
-        }
-        if (nready < 0) continue;
-
-        /* 一次性非阻塞排空内核缓冲区里积压的所有包，避免阻塞丢包 */
-        while (g_running) {
-            struct sockaddr_ll from;
-            socklen_t fromlen = sizeof(from);
-            ssize_t n = recvfrom(raw_sock, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &fromlen);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break; /* EAGAIN / EWOULDBLOCK */
-            }
-            if (n == 0) continue;
-            if (fromlen >= (socklen_t)sizeof(from) && from.sll_pkttype == PACKET_OUTGOING) continue;
-
-            if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
-            struct iphdr *iph = (struct iphdr *)(buffer + 14);
-            if (iph->protocol != IPPROTO_TCP) continue;
-
-            int ip_len = iph->ihl * 4;
-            if (n < 14 + ip_len + (ssize_t)sizeof(struct tcphdr)) continue;
-
-            struct tcphdr *tcph = (struct tcphdr *)(buffer + 14 + ip_len);
-            int tcp_len = tcph->doff * 4;
-            int payload_offset = 14 + ip_len + tcp_len;
-            int payload_len = (int)n - payload_offset;
-
-            if (payload_len <= 0) continue;
-            g_stat_intercepted++;
-
-            const char *payload = (const char *)(buffer + payload_offset);
-
-            // 探测点 A：探测到 SYNC 指令
-            if (is_sync_start(payload, payload_len)) {
+        if (active_burst) {
+            usleep(EBPF_COALESCE_US);
+        } else {
+            fd_set rset;
+            FD_ZERO(&rset);
+            FD_SET(raw_sock, &rset);
+            struct timeval tv = out_len > 0
+                ? (struct timeval){ .tv_sec = 0, .tv_usec = EBPF_FLUSH_MAX_DELAY_MS * 1000 }
+                : (struct timeval){ .tv_sec = 0, .tv_usec = 200000 };
+            int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
+            if (nready == 0) {
                 if (out_len > 0) {
                     send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
                     out_len = 0;
                     last_flush_ms = ebpf_now_ms();
                 }
-                struct timeval now;
-                gettimeofday(&now, NULL);
-                struct tm *tm_info = localtime(&now.tv_sec);
-                char time_str[32];
-                strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
-                g_is_syncing = 1;
-                printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
-                       time_str, now.tv_usec);
-                printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
                 continue;
             }
+            if (nready < 0) continue;
+        }
 
-            // 探测点 B：探测到 sync finished 指令
-            if (is_sync_finished(payload, payload_len)) {
-                struct timeval now;
-                gettimeofday(&now, NULL);
-                struct tm *tm_info = localtime(&now.tv_sec);
-                char time_str[32];
-                strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
-                g_is_syncing = 0;
-                printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
-                       time_str, now.tv_usec);
-                if (g_sync_buf_len > 0) {
-                    printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
-                           g_sync_buf_len, slave_ip, slave_port);
-                    if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                    if (slave_fd >= 0) {
-                        ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
-                        printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
-                    }
-                    g_sync_buf_len = 0;
-                } else {
-                    printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
-                }
-                continue;
+        /* 批量 recvmmsg 排空内核环形缓冲，突发流量下 8ms 合并收割大幅减少进程唤醒 */
+        int got_any = 0;
+        while (g_running) {
+            int nmsgs = recvmmsg(raw_sock, msgs, EBPF_RECV_BATCH, MSG_DONTWAIT, NULL);
+            if (nmsgs < 0) {
+                if (errno == EINTR) continue;
+                break; /* EAGAIN / EWOULDBLOCK */
             }
+            if (nmsgs == 0) break;
+            got_any = 1;
 
-            // 探测点 C：拦截写操作（SET / DEL / HSET 等）
-            if (is_write_command(payload, payload_len)) {
-                if (g_is_syncing) {
-                    g_stat_buffered++;
-                    sync_buf_append(payload, payload_len);
+            for (int m = 0; m < nmsgs; m++) {
+                ssize_t n = (ssize_t)msgs[m].msg_len;
+                const struct sockaddr_ll *from = &from_addrs[m];
+                socklen_t fromlen = msgs[m].msg_hdr.msg_namelen;
+                msgs[m].msg_hdr.msg_namelen = sizeof(struct sockaddr_ll);
+
+                if (n <= 0) continue;
+                if (fromlen >= (socklen_t)sizeof(*from) && from->sll_pkttype == PACKET_OUTGOING) continue;
+
+                const unsigned char *pkt = pkt_bufs + (size_t)m * BUFFER_SIZE;
+                if (n < 14 + (ssize_t)sizeof(struct iphdr)) continue;
+                const struct iphdr *iph = (const struct iphdr *)(pkt + 14);
+                if (iph->protocol != IPPROTO_TCP) continue;
+
+                int ip_len = iph->ihl * 4;
+                if (n < 14 + ip_len + (ssize_t)sizeof(struct tcphdr)) continue;
+
+                const struct tcphdr *tcph = (const struct tcphdr *)(pkt + 14 + ip_len);
+                int tcp_len = tcph->doff * 4;
+                int payload_offset = 14 + ip_len + tcp_len;
+                int payload_len = (int)n - payload_offset;
+
+                if (payload_len <= 0) continue;
+                g_stat_intercepted++;
+
+                const char *payload = (const char *)(pkt + payload_offset);
+
+                /* 高频 SET 快速判定，免去控制命令 memmem 全文扫描 */
+                int is_write = 0;
+                if (payload_len >= 13 && memcmp(payload, "*3\r\n$3\r\nSET\r\n", 13) == 0) {
+                    is_write = 1;
                 } else {
-                    g_stat_replicated++;
-                    g_stat_bytes += (unsigned long)payload_len;
-                    if (out_len + (size_t)payload_len > sizeof(out_batch)) {
-                        send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                        out_len = 0;
-                        last_flush_ms = ebpf_now_ms();
-                    }
-                    if ((size_t)payload_len <= sizeof(out_batch)) {
-                        memcpy(out_batch + out_len, payload, (size_t)payload_len);
-                        out_len += (size_t)payload_len;
-                        if (out_len >= EBPF_FLUSH_BATCH_BYTES) {
+                    // 探测点 A：探测到 SYNC 指令
+                    if (is_sync_start(payload, payload_len)) {
+                        if (out_len > 0) {
                             send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
                             out_len = 0;
                             last_flush_ms = ebpf_now_ms();
                         }
+                        struct timeval now;
+                        gettimeofday(&now, NULL);
+                        struct tm *tm_info = localtime(&now.tv_sec);
+                        char time_str[32];
+                        strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+                        g_is_syncing = 1;
+                        printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
+                               time_str, now.tv_usec);
+                        printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
+                        continue;
+                    }
+
+                    // 探测点 B：探测到 sync finished 指令
+                    if (is_sync_finished(payload, payload_len)) {
+                        struct timeval now;
+                        gettimeofday(&now, NULL);
+                        struct tm *tm_info = localtime(&now.tv_sec);
+                        char time_str[32];
+                        strftime(time_str, sizeof(time_str), "%H:%M:%S", tm_info);
+                        g_is_syncing = 0;
+                        printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
+                               time_str, now.tv_usec);
+                        if (g_sync_buf_len > 0) {
+                            printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
+                                   g_sync_buf_len, slave_ip, slave_port);
+                            if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
+                            if (slave_fd >= 0) {
+                                ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
+                                printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
+                            }
+                            g_sync_buf_len = 0;
+                        } else {
+                            printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
+                        }
+                        continue;
+                    }
+
+                    is_write = is_write_command(payload, payload_len);
+                }
+
+                // 探测点 C：转发写操作（SET / DEL / HSET 等）
+                if (is_write) {
+                    if (g_is_syncing) {
+                        g_stat_buffered++;
+                        sync_buf_append(payload, (size_t)payload_len);
                     } else {
-                        send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
-                        last_flush_ms = ebpf_now_ms();
+                        g_stat_replicated++;
+                        g_stat_bytes += (unsigned long)payload_len;
+                        if (out_len + (size_t)payload_len > out_cap) {
+                            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                            out_len = 0;
+                            last_flush_ms = ebpf_now_ms();
+                        }
+                        if ((size_t)payload_len <= out_cap) {
+                            memcpy(out_batch + out_len, payload, (size_t)payload_len);
+                            out_len += (size_t)payload_len;
+                            if (out_len >= EBPF_FLUSH_BATCH_BYTES) {
+                                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                                out_len = 0;
+                                last_flush_ms = ebpf_now_ms();
+                            }
+                        } else {
+                            send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
+                            last_flush_ms = ebpf_now_ms();
+                        }
                     }
                 }
             }
         }
 
-        if (out_len >= EBPF_FLUSH_BATCH_BYTES ||
-            (out_len > 0 && ebpf_now_ms() - last_flush_ms >= EBPF_FLUSH_MAX_DELAY_MS)) {
-            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-            out_len = 0;
-            last_flush_ms = ebpf_now_ms();
+        if (!got_any) {
+            active_burst = 0;
+            if (out_len > 0) {
+                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                out_len = 0;
+                last_flush_ms = ebpf_now_ms();
+            }
+        } else {
+            active_burst = 1;
+            if (out_len >= EBPF_FLUSH_BATCH_BYTES ||
+                (out_len > 0 && ebpf_now_ms() - last_flush_ms >= EBPF_FLUSH_MAX_DELAY_MS)) {
+                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
+                out_len = 0;
+                last_flush_ms = ebpf_now_ms();
+            }
         }
     }
 
@@ -559,6 +625,8 @@ int main(int argc, char *argv[]) {
     close(raw_sock);
     close(bpf_fd);
     if (g_sync_buf) free(g_sync_buf);
+    free(pkt_bufs);
+    free(out_batch);
 
     printf("\033[1;36m================================================================================\033[0m\n");
     printf("\033[1;32m eBPF Replication Session Summary:\033[0m\n");

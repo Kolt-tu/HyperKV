@@ -16,8 +16,8 @@
 #include <time.h>
 #include <sys/time.h>
 
-#define REPL_WAKE_BATCH_BYTES  32768
-#define REPL_WAKE_MAX_DELAY_MS 5
+#define REPL_WAKE_BATCH_BYTES  65536
+#define REPL_WAKE_MAX_DELAY_MS 25
 
 static long long repl_now_ms(void) {
     struct timespec ts;
@@ -49,7 +49,7 @@ typedef struct {
 
 static int rbuf_append(rbuf_t *b, const char *data, size_t len) {
     if (b->len + len > b->cap) {
-        size_t ncap = b->cap ? b->cap : 64 * 1024;
+        size_t ncap = b->cap ? b->cap : 128 * 1024;
         while (ncap < b->len + len) ncap *= 2;
         char *p = realloc(b->data, ncap);
         if (!p) return -1;
@@ -100,6 +100,8 @@ static int              g_online_slaves = 0;       // 修改在 g_slaves_lock �
 static int              g_need_wake = 0;          // 本轮事件循环有新数据要发，由 repl_before_sleep 统一唤醒复制线程
 static long long        g_last_wake_ms = 0;
 static rbuf_t           g_stage = {0};             // 主线程暂存写缓冲（受 g_data_lock 保护，批量刷入从机队列）
+static unsigned int     r_poll_skip = 0;
+static size_t           r_last_stage_len = 0;
 static int g_repl_epfd = -1, g_repl_wakefd = -1, g_repl_listenfd = -1;
 
 #define TAG_LISTEN  (-1)
@@ -147,6 +149,7 @@ static void repl_drain_stage_both_locked(void) {
         woke_any = 1;
     }
     ATOMIC_SET(g_stage.len, 0);
+    ATOMIC_SET(r_last_stage_len, 0);
     if (woke_any) ATOMIC_SET(g_need_wake, 1);
 }
 
@@ -165,11 +168,63 @@ void repl_feed(const char *data, size_t len) {
     }
 }
 
+static inline int r_u64_to_dec(char *dst, size_t v) {
+    char tmp[24];
+    int len = 0;
+    do {
+        tmp[len++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (int i = 0; i < len; i++) {
+        dst[i] = tmp[len - 1 - i];
+    }
+    return len;
+}
+
+void repl_feed_set(const char *key, size_t klen, const char *val, size_t vlen) {
+    if (ATOMIC_GET(g_online_slaves) == 0 || !key || !val) return;
+    size_t need = klen + vlen + 64;
+    if (g_stage.len + need > g_stage.cap) {
+        size_t ncap = g_stage.cap ? g_stage.cap : 128 * 1024;
+        while (ncap < g_stage.len + need) ncap *= 2;
+        char *p = realloc(g_stage.data, ncap);
+        if (!p) return;
+        g_stage.data = p;
+        g_stage.cap = ncap;
+    }
+    char *w = g_stage.data + g_stage.len;
+    memcpy(w, "*3\r\n$3\r\nSET\r\n$", 14);
+    w += 14;
+    w += r_u64_to_dec(w, klen);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, key, klen);
+    w += klen;
+    memcpy(w, "\r\n$", 3);
+    w += 3;
+    w += r_u64_to_dec(w, vlen);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, val, vlen);
+    w += vlen;
+    *w++ = '\r'; *w++ = '\n';
+    ATOMIC_SET(g_stage.len, (size_t)(w - g_stage.data));
+    if (g_stage.len >= REPL_WAKE_BATCH_BYTES) {
+        repl_flush_stage_locked();
+    }
+}
+
 // 主线程每轮事件循环调用一次：积攒到批次阈值或超过最大延迟后唤醒复制线程发送（减少锁竞争、eventfd 与网卡小包中断）
 int repl_before_sleep(void) {
     size_t slen = ATOMIC_GET(g_stage.len);
     int nw = ATOMIC_GET(g_need_wake);
     if (slen == 0 && !nw) return -1;
+
+    if (!nw && slen < REPL_WAKE_BATCH_BYTES) {
+        if (slen != ATOMIC_GET(r_last_stage_len) && (++r_poll_skip & 63) != 0) {
+            ATOMIC_SET(r_last_stage_len, slen);
+            return REPL_WAKE_MAX_DELAY_MS;
+        }
+        ATOMIC_SET(r_last_stage_len, slen);
+    }
 
     long long now = repl_now_ms();
     if (!nw && slen < REPL_WAKE_BATCH_BYTES && now - g_last_wake_ms < REPL_WAKE_MAX_DELAY_MS) {

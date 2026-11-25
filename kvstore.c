@@ -882,6 +882,10 @@ static inline void propagate_set(const char *key, int klen, const char *value, i
         journal_feed_set(key, (size_t)klen, value, (size_t)vlen);
         return;
     }
+    if (do_repl && !do_journal) {
+        repl_feed_set(key, (size_t)klen, value, (size_t)vlen);
+        return;
+    }
 
     static __thread char *buf = NULL;
     static __thread int   buf_cap = 0;
