@@ -58,6 +58,15 @@
 
 ![实时主从同步性能对比](readme_picture/实时主从同步性能对比.png)
 
+**优化后实测**
+| 同步方式 | QPS |
+| :--- | :--- |
+| 关闭主从同步 | 5,254 |
+| 开启主从同步 eBPF 转发 | 5,335 |
+| 开启主从同步网络转发 | 5,333 |
+
+![实时主从同步性能对比优化](readme_picture/实时主从同步性能对比优化.png)
+
 #### (2) 已有数据全量同步传输速度（1 GB 传输）
 | 传输方式 | 传输速度 |
 | :--- | :--- |
@@ -68,6 +77,17 @@
 ![RDMA 传输测试](readme_picture/RDMA.png)
 ![sendfile 传输测试](readme_picture/sendfile.png)
 ![iperf3 带宽测试](readme_picture/iperf3.png)
+
+**优化后实测**
+| 传输方式 | 传输速度 |
+| :--- | :--- |
+| RDMA | 14.78 MB/s |
+| sendfile | 101.64 MB/s |
+| iperf3 | 101 MB/s |
+
+![RDMA 传输测试优化](readme_picture/RDMA优化.png)
+![sendfile 传输测试优化](readme_picture/sendfile%20优化.png)
+![iperf3 带宽测试优化](readme_picture/iperf3优化.png)
 
 ### 2. 增量持久化性能测试（单连接逐条，10w 条）
 | 测试项 | QPS |
@@ -80,12 +100,14 @@
 
 ![增量持久化测试](readme_picture/增量持久化测试.png)
 
-**优化后开启 AOF 实测（移除阻塞 `reap_wait`，改为主循环统一批量异步提交 `io_uring`）**
-| 测试项 | 数量 | 耗时 | QPS |
-| :--- | :--- | :--- | :--- |
-| kvstore SET (开 AOF，优化后) | 100,000 | 20,963.5 ms | 4,770 |
+**优化后实测**
+| 测试项 | QPS |
+| :--- | :--- |
+| ECHO | 5,968 |
+| kvstore SET (关 AOF) | 5,560 |
+| kvstore SET (开 AOF) | 5,463 |
 
-![优化后的开启AOF](readme_picture/优化后的开启AOF.png)
+![增量持久化测试优化](readme_picture/增量持久化测试前三行（AOF优化）.png)
 
 ### 3. 全量持久化 SAVE 指令性能测试（单连接逐条）
 | SAVE 频率 | QPS |
@@ -96,6 +118,16 @@
 | 1k/次 SAVE | 4,183 |
 
 ![全量持久化 SAVE 测试](readme_picture/全量save.png)
+
+**优化后实测**
+| SAVE 频率 | QPS |
+| :--- | :--- |
+| 100w/次 SAVE | 5,247 |
+| 10w/次 SAVE | 5,346 |
+| 1w/次 SAVE | 5,722 |
+| 1k/次 SAVE | 5,697 |
+
+![全量持久化 SAVE 测试优化](readme_picture/全量save优化.png)
 
 ### 4. 批量处理 Pipeline QPS 对比 (redis-benchmark `-c 1 -n 100000`)
 | 批量条数 | kvstore QPS | Redis QPS |
@@ -108,23 +140,62 @@
 
 ![批量处理 Pipeline 测试](readme_picture/批量测试.png)
 
-### 5. 内存管理三态测试 (10w 条数据负载)
+**优化后实测**
+| 批量条数 | kvstore QPS | Redis QPS |
+| :--- | :--- | :--- |
+| 10 条 | 36,832.41 | 28,441.41 |
+| 20 条 | 67,842.61 | 54,406.96 |
+| 40 条 | 115,473.45 | 93,896.71 |
+| 80 条 | 229,885.06 | 138,696.25 |
+| 160 条 | 440,528.62 | 271,002.72 |
+
+![批量处理 Pipeline 测试优化](readme_picture/批量对比优化.png)
+
+### 5. 内存管理三态测试 (10w 条数据负载，`htop` 实测)
 
 #### (1) 红黑树引擎 (rbtree)
 | 分配器方式 | 内存指标 | 开始状态 (KB) | 峰值状态 (KB) | 结束状态 (KB) |
 | :--- | :--- | :--- | :--- | :--- |
-| 无内存池 (glibc) | 物理内存 (RSS)<br>虚拟内存 (VM) | 14,612<br>60,276 | 31,772<br>77,460 | 14,612<br>60,276 |
-| 自研内存池 (mempool) | 物理内存 (RSS)<br>虚拟内存 (VM) | 18,572<br>64,496 | 36,524<br>82,416 | 18,572<br>64,496 |
-| jemalloc | 物理内存 (RSS)<br>虚拟内存 (VM) | 14,612<br>60,400 | 28,340<br>74,224 | 14,476<br>60,400 |
+| 无内存池 (glibc) | 物理内存 (RSS)<br>虚拟内存 (VM) | 12,768<br>53,380 | 29,928<br>70,568 | 12,780<br>53,380 |
+| 自研内存池 (mempool) | 物理内存 (RSS)<br>虚拟内存 (VM) | 16,676<br>57,604 | 34,628<br>75,524 | 16,696<br>57,604 |
+| jemalloc | 物理内存 (RSS)<br>虚拟内存 (VM) | 12,676<br>53,376 | 26,668<br>67,456 | 12,816<br>53,632 |
+
+- **自研内存池 (`mempool`)：开始 / 峰值 / 结束**
+![rbtree_mempool_start](readme_picture/mem_rbtree_mempool_1_start.jpg)
+![rbtree_mempool_peak](readme_picture/mem_rbtree_mempool_2_peak.jpg)
+![rbtree_mempool_end](readme_picture/mem_rbtree_mempool_3_end.jpg)
+
+- **`jemalloc`：开始 / 峰值 / 结束**
+![rbtree_jemalloc_start](readme_picture/mem_rbtree_jemalloc_1_start.jpg)
+![rbtree_jemalloc_peak](readme_picture/mem_rbtree_jemalloc_2_peak.jpg)
+![rbtree_jemalloc_end](readme_picture/mem_rbtree_jemalloc_3_end.jpg)
+
+- **无内存池 (`system` / glibc)：开始 / 峰值 / 结束**
+![rbtree_system_start](readme_picture/mem_rbtree_system_1_start.jpg)
+![rbtree_system_peak](readme_picture/mem_rbtree_system_2_peak.jpg)
+![rbtree_system_end](readme_picture/mem_rbtree_system_3_end.jpg)
 
 #### (2) 哈希表引擎 (hash)
 | 分配器方式 | 内存指标 | 开始状态 (KB) | 峰值状态 (KB) | 结束状态 (KB) |
 | :--- | :--- | :--- | :--- | :--- |
-| 无内存池 (glibc) | 物理内存 (RSS)<br>虚拟内存 (VM) | 14,624<br>60,276 | 28,616<br>74,336 | 14,736<br>67,612 |
-| 自研内存池 (mempool) | 物理内存 (RSS)<br>虚拟内存 (VM) | 18,572<br>64,372 | 36,524<br>82,292 | 18,572<br>64,372 |
-| jemalloc | 物理内存 (RSS)<br>虚拟内存 (VM) | 14,612<br>60,276 | 26,756<br>72,564 | 14,476<br>60,276 |
+| 无内存池 (glibc) | 物理内存 (RSS)<br>虚拟内存 (VM) | 12,716<br>53,380 | 26,708<br>67,440 | 12,852<br>61,876 |
+| 自研内存池 (mempool) | 物理内存 (RSS)<br>虚拟内存 (VM) | 16,704<br>57,604 | 34,656<br>75,524 | 16,720<br>57,604 |
+| jemalloc | 物理内存 (RSS)<br>虚拟内存 (VM) | 12,732<br>53,376 | 23,820<br>64,384 | 12,872<br>53,632 |
 
-![内存管理三态测试](readme_picture/内存测试.png)
+- **自研内存池 (`mempool`)：开始 / 峰值 / 结束**
+![hash_mempool_start](readme_picture/mem_hash_mempool_1_start.jpg)
+![hash_mempool_peak](readme_picture/mem_hash_mempool_2_peak.jpg)
+![hash_mempool_end](readme_picture/mem_hash_mempool_3_end.jpg)
+
+- **`jemalloc`：开始 / 峰值 / 结束**
+![hash_jemalloc_start](readme_picture/mem_hash_jemalloc_1_start.jpg)
+![hash_jemalloc_peak](readme_picture/mem_hash_jemalloc_2_peak.jpg)
+![hash_jemalloc_end](readme_picture/mem_hash_jemalloc_3_end.jpg)
+
+- **无内存池 (`system` / glibc)：开始 / 峰值 / 结束**
+![hash_system_start](readme_picture/mem_hash_system_1_start.jpg)
+![hash_system_peak](readme_picture/mem_hash_system_2_peak.jpg)
+![hash_system_end](readme_picture/mem_hash_system_3_end.jpg)
 ---
 
 ## 四、快速运行与测试指令
