@@ -89,11 +89,11 @@ static int load_ebpf_filter(int target_port) {
         // 3: r0 = *(u16 *)skb[12] (以太网类型)
         { .code = BPF_LD | BPF_ABS | BPF_H, .imm = 12 },
         // 4: if r0 != 0x0800 (IPv4) goto drop (24)
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 19, .imm = 0x0800 },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .off = 19, .imm = 0x0800 },
         // 5: r0 = *(u8 *)skb[23] (IP 协议号)
         { .code = BPF_LD | BPF_ABS | BPF_B, .imm = 23 },
         // 6: if r0 != IPPROTO_TCP goto drop (24)
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 17, .imm = IPPROTO_TCP },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .off = 17, .imm = IPPROTO_TCP },
         // 7: r0 = *(u16 *)skb[16] (IP 总长度 tot_len)
         { .code = BPF_LD | BPF_ABS | BPF_H, .imm = 16 },
         // 8: r8 = r0
@@ -113,7 +113,7 @@ static int load_ebpf_filter(int target_port) {
         // 15: r0 = *(u16 *)skb[r7 + 2] (TCP 目的端口)
         { .code = BPF_LD | BPF_IND | BPF_H, .src_reg = BPF_REG_7, .imm = 2 },
         // 16: if r0 != target_port goto drop (24)
-        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0, .off = 7, .imm = target_port },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .off = 7, .imm = target_port },
         // 17: r0 = *(u8 *)skb[r7 + 12] (TCP data offset 字节)
         { .code = BPF_LD | BPF_IND | BPF_B, .src_reg = BPF_REG_7, .imm = 12 },
         // 18: r0 >>= 4
