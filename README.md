@@ -47,49 +47,7 @@
 
 ## 三、性能测试数据
 
-### 1. 主从同步性能测试
-
-#### (1) 实时主从同步性能对比（单连接逐条，10w 条）
-| 同步方式 | QPS |
-| :--- | :--- |
-| 关闭主从同步 | 5,908 |
-| 开启主从同步 eBPF 转发 | 6,476 |
-| 开启主从同步网络转发 | 7,406 |
-
-![实时主从同步性能对比](readme_picture/实时主从同步性能对比.png)
-
-**优化后实测**
-| 同步方式 | QPS |
-| :--- | :--- |
-| 关闭主从同步 | 5,254 |
-| 开启主从同步 eBPF 转发 | 5,335 |
-| 开启主从同步网络转发 | 5,333 |
-
-![实时主从同步性能对比优化](readme_picture/实时主从同步性能对比优化.png)
-
-#### (2) 已有数据全量同步传输速度（1 GB 传输）
-| 传输方式 | 传输速度 |
-| :--- | :--- |
-| RDMA | 11.60 MB/s |
-| sendfile | 44.40 MB/s |
-| iperf3 | 101.1 MB/s (sender: 809 Mbits/sec) / 52.1 MB/s (receiver: 417 Mbits/sec) |
-
-![RDMA 传输测试](readme_picture/RDMA.png)
-![sendfile 传输测试](readme_picture/sendfile.png)
-![iperf3 带宽测试](readme_picture/iperf3.png)
-
-**优化后实测**
-| 传输方式 | 传输速度 |
-| :--- | :--- |
-| RDMA | 14.78 MB/s |
-| sendfile | 101.64 MB/s |
-| iperf3 | 101 MB/s |
-
-![RDMA 传输测试优化](readme_picture/RDMA优化.png)
-![sendfile 传输测试优化](readme_picture/sendfile%20优化.png)
-![iperf3 带宽测试优化](readme_picture/iperf3优化.png)
-
-### 2. 增量持久化性能测试（单连接逐条，10w 条）
+### 1. 增量持久化性能测试（单连接逐条，10w 条）
 | 测试项 | QPS |
 | :--- | :--- |
 | ECHO | 5,333 |
@@ -109,7 +67,7 @@
 
 ![增量持久化测试优化](readme_picture/增量持久化测试前三行（AOF优化）.png)
 
-### 3. 全量持久化 SAVE 指令性能测试（单连接逐条）
+### 2. 全量持久化 SAVE 指令性能测试（单连接逐条）
 | SAVE 频率 | QPS |
 | :--- | :--- |
 | 100w/次 SAVE | 5,158 |
@@ -129,7 +87,7 @@
 
 ![全量持久化 SAVE 测试优化](readme_picture/全量save优化.png)
 
-### 4. 批量处理 Pipeline QPS 对比 (redis-benchmark `-c 1 -n 100000`)
+### 3. 批量处理 Pipeline QPS 对比 (redis-benchmark `-c 1 -n 100000`)
 | 批量条数 | kvstore QPS | Redis QPS |
 | :--- | :--- | :--- |
 | 10 条 | 41,067.76 | 22,568.27 |
@@ -151,7 +109,7 @@
 
 ![批量处理 Pipeline 测试优化](readme_picture/批量对比优化.png)
 
-### 5. 内存管理三态测试 (10w 条数据负载，`htop` 实测)
+### 4. 内存管理三态测试 (10w 条数据负载，`htop` 实测)
 
 #### (1) 红黑树引擎 (rbtree)
 | 分配器方式 | 内存指标 | 开始状态 (KB) | 峰值状态 (KB) | 结束状态 (KB) |
@@ -196,6 +154,48 @@
 ![hash_system_start](readme_picture/mem_hash_system_1_start.jpg)
 ![hash_system_peak](readme_picture/mem_hash_system_2_peak.jpg)
 ![hash_system_end](readme_picture/mem_hash_system_3_end.jpg)
+
+### 5. 主从同步性能测试
+
+#### (1) 实时主从同步性能对比（单连接逐条，10w 条）
+| 同步方式 | QPS |
+| :--- | :--- |
+| 关闭主从同步 | 5,908 |
+| 开启主从同步 eBPF 转发 | 6,476 |
+| 开启主从同步网络转发 | 7,406 |
+
+![实时主从同步性能对比](readme_picture/实时主从同步性能对比.png)
+
+**优化后实测**
+| 同步方式 | QPS |
+| :--- | :--- |
+| 关闭主从同步 | 5,254 |
+| 开启主从同步 eBPF 转发 | 5,335 |
+| 开启主从同步网络转发 | 5,333 |
+
+![实时主从同步性能对比优化](readme_picture/实时主从同步性能对比优化.png)
+
+#### (2) 已有数据全量同步传输速度（1 GB 传输）
+| 传输方式 | 传输速度 |
+| :--- | :--- |
+| RDMA | 11.60 MB/s |
+| sendfile | 44.40 MB/s |
+| iperf3 | 101.1 MB/s (sender: 809 Mbits/sec) / 52.1 MB/s (receiver: 417 Mbits/sec) |
+
+![RDMA 传输测试](readme_picture/RDMA.png)
+![sendfile 传输测试](readme_picture/sendfile.png)
+![iperf3 带宽测试](readme_picture/iperf3.png)
+
+**优化后实测**
+| 传输方式 | 传输速度 |
+| :--- | :--- |
+| RDMA | 14.78 MB/s |
+| sendfile | 101.64 MB/s |
+| iperf3 | 101 MB/s |
+
+![RDMA 传输测试优化](readme_picture/RDMA优化.png)
+![sendfile 传输测试优化](readme_picture/sendfile%20优化.png)
+![iperf3 带宽测试优化](readme_picture/iperf3优化.png)
 ---
 
 ## 四、快速运行与测试指令
