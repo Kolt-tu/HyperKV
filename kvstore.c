@@ -871,6 +871,26 @@ static inline void propagate(const char *cmd, const char *key, const char *value
     if (do_repl)    repl_feed(buf, (size_t)n);
 }
 
+static inline void propagate_set(const char *key, int klen, const char *value, int vlen) {
+    if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
+    int do_journal = (g_config.persistence == KVS_PERSIST_JOURNAL);
+    int do_repl    = (!__atomic_load_n(&g_ebpf_sync_active, __ATOMIC_RELAXED) && repl_has_slaves());
+    if (!do_journal && !do_repl) return;
+    if (!key || klen <= 0 || !value) return;
+
+    if (do_journal && !do_repl) {
+        journal_feed_set(key, (size_t)klen, value, (size_t)vlen);
+        return;
+    }
+
+    static __thread char *buf = NULL;
+    static __thread int   buf_cap = 0;
+    int n = resp_encode_cmd(&buf, &buf_cap, "SET", key, value);
+    if (n <= 0) return;
+    if (do_journal) journal_feed(buf, (size_t)n);
+    if (do_repl)    repl_feed(buf, (size_t)n);
+}
+
 /* =====================================================================
  * 四、命令执行（含 SET/GET/MOD/DEL/EXIST 及批量 MSET/MGET、MEMSTAT 等）
  * ===================================================================== */
@@ -1023,7 +1043,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
         int ret = kvs_array_upsert(&global_array, argv[1], argv[2]);
         if (ret < 0) return out_error(o, "ERR set failed");
         if (ret == 2) snap_mark_full_dirty();
-        propagate(cmd, argv[1], argv[2]);
+        propagate_set(argv[1], argl[1], argv[2], argl[2]);
         return out_status(o, "OK");
     }
     if ((cmd[0] == 'G' || cmd[0] == 'g') && (cmd[1] == 'E' || cmd[1] == 'e') &&

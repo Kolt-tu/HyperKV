@@ -43,8 +43,10 @@ void uring_snap_close(void);
 
 /* 打开 journal 文件（启动时 journal 回放完成之后调用） */
 int  journal_open(const char *path, int fsync_policy);
-/* 追加一条已经编码好的 RESP 命令（直接写入内存缓冲区并累计整文件 CRC32） */
+/* 追加一条已经编码好的 RESP 命令（直接写入内存缓冲区并按批累计整文件 CRC32） */
 void journal_feed(const char *data, size_t len);
+/* 高频 SET 命令直接格式化写入 journal 缓冲区（免中间编码缓冲区拷贝） */
+void journal_feed_set(const char *key, size_t klen, const char *val, size_t vlen);
 /* 事件循环每轮等待前调用：提交写入 / fsync、回收完成事件 */
 int  journal_before_sleep(void);
 /* 阻塞直到所有数据写入并 fsync 到磁盘 */

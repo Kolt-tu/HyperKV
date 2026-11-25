@@ -337,11 +337,14 @@ static off_t  j_fsync_target;
 static long long j_last_fsync_ms;
 static long long j_last_write_ms;
 
-#define J_BATCH_BYTES        16384
-#define J_BATCH_MAX_DELAY_MS 5
+#define J_BATCH_BYTES        65536
+#define J_BATCH_MAX_DELAY_MS 50
 
 static unsigned long long j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes;
-static uint32_t j_running_crc32 = 0;
+static uint32_t           j_running_crc32   = 0;
+static size_t             j_active_crc_done = 0;
+static unsigned int       j_poll_skip       = 0;
+static size_t             j_last_active_len = 0;
 
 static long long now_ms(void) {
     struct timespec ts;
@@ -353,9 +356,18 @@ static long long now_ms(void) {
     return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
+static void journal_crc_catchup(void) {
+    if (j_active.len > j_active_crc_done) {
+        j_running_crc32 = kvs_crc32(j_running_crc32,
+                                    j_active.data + j_active_crc_done,
+                                    j_active.len - j_active_crc_done);
+        j_active_crc_done = j_active.len;
+    }
+}
+
 static int buf_append(jbuf_t *b, const char *data, size_t len) {
     if (b->len + len > b->cap) {
-        size_t ncap = b->cap ? b->cap : 64 * 1024;
+        size_t ncap = b->cap ? b->cap : 128 * 1024;
         while (ncap < b->len + len) ncap *= 2;
         char *p = (char *)realloc(b->data, ncap);
         if (!p) return -1;
@@ -385,10 +397,13 @@ static struct io_uring_sqe *start_write_if_idle(void) {
     if (j_write_inflight) return NULL;
     if (j_flight.len == 0) {
         if (j_active.len == 0) return NULL;
+        journal_crc_catchup();
         jbuf_t tmp = j_flight;
         j_flight = j_active;
         j_active = tmp;
         j_active.len = 0;
+        j_active_crc_done = 0;
+        j_last_active_len = 0;
         j_flight_done = 0;
         j_flight_off = j_file_end;
         j_file_end += j_flight.len;
@@ -430,6 +445,7 @@ static void handle_cqe(struct io_uring_cqe *cqe) {
         }
         j_written = j_flight_off + j_flight.len;
         j_flight.len = 0;
+        j_flight_done = 0;
         j_stat_writes++;
     } else if (tag == J_TAG_FSYNC) {
         j_fsync_inflight = 0;
@@ -464,6 +480,7 @@ static void reap_wait(void) {
 }
 
 static int sync_write_all(void) {
+    journal_crc_catchup();
     size_t off = 0;
     while (off < j_active.len) {
         ssize_t n = pwrite(j_fd, j_active.data + off, j_active.len - off, j_file_end + off);
@@ -481,9 +498,13 @@ static int sync_write_all(void) {
     if (off < j_active.len) {
         memmove(j_active.data, j_active.data + off, j_active.len - off);
         j_active.len -= off;
+        j_active_crc_done = j_active.len;
+        j_last_active_len = j_active.len;
         return -1;
     }
     j_active.len = 0;
+    j_active_crc_done = 0;
+    j_last_active_len = 0;
     return 0;
 }
 
@@ -498,21 +519,45 @@ static void sync_fsync(void) {
 }
 
 static int sync_before_sleep(void) {
-    if (j_active.len > 0) sync_write_all();
     long long now = now_ms();
-    if (j_written > j_synced) {
-        if (j_policy == JOURNAL_FSYNC_ALWAYS) {
-            sync_fsync();
-        } else if (j_policy == JOURNAL_FSYNC_EVERYSEC) {
-            if (now - j_last_fsync_ms >= 1000) sync_fsync();
-            else return (int)(1000 - (now - j_last_fsync_ms));
-        }
+    if (j_policy == JOURNAL_FSYNC_ALWAYS) {
+        if (j_active.len > 0) sync_write_all();
+        if (j_written > j_synced) sync_fsync();
+        return -1;
     }
-    return -1;
+
+    int fsync_due = (j_policy == JOURNAL_FSYNC_EVERYSEC &&
+                     (j_written > j_synced || j_active.len > 0) &&
+                     now - j_last_fsync_ms >= 1000);
+    if (j_active.len >= J_BATCH_BYTES ||
+        (j_active.len > 0 && (fsync_due || now - j_last_write_ms >= J_BATCH_MAX_DELAY_MS))) {
+        sync_write_all();
+        j_last_write_ms = now;
+    }
+    if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced &&
+        now - j_last_fsync_ms >= 1000) {
+        sync_fsync();
+    }
+
+    int timeout = -1;
+    if (j_active.len > 0) {
+        long long wleft = J_BATCH_MAX_DELAY_MS - (now - j_last_write_ms);
+        timeout = (wleft > 0) ? (int)wleft : 1;
+    }
+    if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
+        long long fleft = 1000 - (now - j_last_fsync_ms);
+        int ft = (fleft > 0) ? (int)fleft : 1;
+        if (timeout < 0 || ft < timeout) timeout = ft;
+    }
+    return timeout;
 }
 
 int journal_open(const char *path, int fsync_policy) {
     if (j_fd >= 0) return 0;
+    j_active_crc_done = 0;
+    j_flight_done     = 0;
+    j_poll_skip       = 0;
+    j_last_active_len = 0;
 
     j_fd = open(path, O_RDWR | O_CREAT, 0644);
     if (j_fd < 0) {
@@ -574,7 +619,51 @@ void journal_feed(const char *data, size_t len) {
         LOG_ERROR("journal buffer malloc failed, %zu bytes dropped", len);
         return;
     }
-    j_running_crc32 = kvs_crc32(j_running_crc32, data, len);
+    j_stat_commands++;
+}
+
+static inline int j_u64_to_dec(char *dst, size_t v) {
+    char tmp[24];
+    int len = 0;
+    do {
+        tmp[len++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (int i = 0; i < len; i++) {
+        dst[i] = tmp[len - 1 - i];
+    }
+    return len;
+}
+
+void journal_feed_set(const char *key, size_t klen, const char *val, size_t vlen) {
+    if (j_fd < 0 || !key || !val) return;
+    size_t need = klen + vlen + 64;
+    if (j_active.len + need > j_active.cap) {
+        size_t ncap = j_active.cap ? j_active.cap : 128 * 1024;
+        while (ncap < j_active.len + need) ncap *= 2;
+        char *p = (char *)realloc(j_active.data, ncap);
+        if (!p) {
+            LOG_ERROR("journal buffer realloc failed, %zu bytes dropped", need);
+            return;
+        }
+        j_active.data = p;
+        j_active.cap = ncap;
+    }
+    char *w = j_active.data + j_active.len;
+    memcpy(w, "*3\r\n$3\r\nSET\r\n$", 14);
+    w += 14;
+    w += j_u64_to_dec(w, klen);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, key, klen);
+    w += klen;
+    memcpy(w, "\r\n$", 3);
+    w += 3;
+    w += j_u64_to_dec(w, vlen);
+    *w++ = '\r'; *w++ = '\n';
+    memcpy(w, val, vlen);
+    w += vlen;
+    *w++ = '\r'; *w++ = '\n';
+    j_active.len = (size_t)(w - j_active.data);
     j_stat_commands++;
 }
 
@@ -584,6 +673,17 @@ int journal_before_sleep(void) {
 
     if (j_active.len == 0 && j_flight.len == 0 && !j_write_inflight && !j_fsync_inflight) {
         if (j_policy != JOURNAL_FSYNC_EVERYSEC || j_written == j_synced) return -1;
+    }
+
+    /* 高频小包写入期间，无在途 I/O 且未满 64KB 时每 64 次直接返回，闲置唤醒（长度未变）立即检查刷盘 */
+    if (j_policy != JOURNAL_FSYNC_ALWAYS &&
+        !j_write_inflight && !j_fsync_inflight && !j_write_error &&
+        j_flight.len == 0 && j_active.len < J_BATCH_BYTES) {
+        if (j_active.len != j_last_active_len && (++j_poll_skip & 63) != 0) {
+            j_last_active_len = j_active.len;
+            return J_BATCH_MAX_DELAY_MS;
+        }
+        j_last_active_len = j_active.len;
     }
 
     reap();
@@ -674,12 +774,14 @@ int journal_flush_all(void) {
 void journal_close(void) {
     if (j_fd < 0) return;
 
+    journal_crc_catchup();
     /* 在文件尾部追加整文件 CRC32 校验尾部（#CRC32:<8位十六进制>\r\n） */
     if (j_file_end > 0 || j_active.len > 0 || j_flight.len > 0) {
         char ftr[32];
         int flen = snprintf(ftr, sizeof(ftr), "#CRC32:%08x\r\n", j_running_crc32);
         if (flen > 0) {
             buf_append(&j_active, ftr, (size_t)flen);
+            j_active_crc_done = j_active.len;
         }
     }
 
@@ -694,17 +796,22 @@ void journal_close(void) {
     memset(&j_active, 0, sizeof(j_active));
     memset(&j_flight, 0, sizeof(j_flight));
     j_last_write_ms = 0;
+    j_active_crc_done = 0;
+    j_flight_done = 0;
+    j_poll_skip = 0;
+    j_last_active_len = 0;
 }
 
 void journal_get_stats(journal_stats_t *st) {
+    journal_crc_catchup();
     memset(st, 0, sizeof(*st));
     st->io_uring       = j_use_uring;
     st->commands       = j_stat_commands;
     st->writes         = j_stat_writes;
     st->fsyncs         = j_stat_fsyncs;
     st->bytes_written  = j_stat_bytes;
-    st->pending_bytes  = j_active.len + (j_flight.len - j_flight_done);
-    st->unsynced_bytes = (unsigned long long)(j_written - j_synced);
+    st->pending_bytes  = j_active.len + (j_flight.len > j_flight_done ? (j_flight.len - j_flight_done) : 0);
+    st->unsynced_bytes = (j_written > j_synced) ? (unsigned long long)(j_written - j_synced) : 0;
     st->running_crc32  = j_running_crc32;
 }
 
