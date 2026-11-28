@@ -4,7 +4,7 @@
 
 ---
 
-## 一、架构规范（第五次演示规范）
+## 一、架构规范
 
 - **单进程架构**：单进程事件驱动模型（NtyCo 协程 + epoll / io_uring），不做多进程。
 - **子模块规范**：协程网络库 NtyCo 作为 Submodule 管理，通过 `git submodule update --init` 拉取构建。

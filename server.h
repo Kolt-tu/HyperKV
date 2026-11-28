@@ -4,6 +4,8 @@
 #ifndef __SERVER_H__
 #define __SERVER_H__
 
+#include "chainbuf.h"
+
 #define BUFFER_LENGTH		16384
 #define BUFFER_INITIAL_SIZE 16384
 #define ENABLE_HTTP         0
@@ -12,25 +14,18 @@
 
 /*
  * 协议处理函数（网络层与 kvstore 的唯一接口）
- *   msg/length : 本连接目前收到、尚未处理的全部数据（可能含多条命令，也可能最后一条不完整）
- *   wbuf/wlen/wsize : 本连接的发送缓冲区，处理函数把回复"追加"进去，空间不够会 realloc
- *   返回值 : >=0 表示本次消费了多少字节（完整命令）；剩下的半包留给下次 recv 后再解析
- *            -1  表示协议格式错误，调用方应在发送完错误信息后关闭连接
+ *   rbuf : 本连接的链式接收缓冲区，处理函数解析并消费（cb_drain）所有完整命令，半包保留待续
+ *   wbuf : 本连接的链式发送缓冲区，处理函数将回复追加进去（动态扩容，无 realloc/memmove）
+ *   返回值 : >=0 表示本次消费并排空的字节数；-1 表示协议格式错误，调用方发送错误回复后关闭连接
  */
-typedef int (*msg_handler)(char *msg, int length, char **wbuf, int *wlen, int *wsize);
+typedef int (*msg_handler)(kvs_chainbuf_t *rbuf, kvs_chainbuf_t *wbuf);
 typedef int (*RCALLBACK)(int fd);
 
 
 struct conn {
     int fd;
-    char *rbuffer;
-    int rlength;    // rbuffer 中已收到、未消费的字节数
-    int rsize;      // rbuffer 容量
-
-    char *wbuffer;
-    int wlength;    // wbuffer 中待发送的字节数
-    int wsize;      // wbuffer 容量
-    int wpos;       // 已发送到的位置（处理一次 send 没发完的情况）
+    kvs_chainbuf_t rbuf;
+    kvs_chainbuf_t wbuf;
 
     RCALLBACK send_callback;
 
@@ -55,7 +50,9 @@ int ws_request(struct conn *c);
 int ws_response(struct conn *c);
 #endif
 #if ENABLE_KVSTORE
-int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);
+int  kvs_protocol_cb(kvs_chainbuf_t *rbuf, kvs_chainbuf_t *wbuf);
+int  kvs_protocol_mem(char *msg, int length);
+void kvs_conn_cleanup(kvs_chainbuf_t *wbuf);
 #endif
 // 由 kvstore 提供：网络层每轮等待事件之前调用（处理退出信号、提交 journal 落盘）
 // 返回值为本轮等待的超时毫秒数，-1 表示无限等待

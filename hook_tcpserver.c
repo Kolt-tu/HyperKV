@@ -49,12 +49,29 @@ static ssize_t fast_co_recv(nty_schedule *sched, int fd, void *buf, size_t len) 
     }
 }
 
-static ssize_t fast_co_send(nty_schedule *sched, int fd, const void *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t ret = send(fd, (const char *)buf + sent, len - sent, MSG_NOSIGNAL);
+static ssize_t fast_co_send_cb(nty_schedule *sched, int fd, kvs_chainbuf_t *wbuf) {
+    size_t total_sent = 0;
+    struct iovec iov[KVS_CB_MAX_IOV];
+
+    while (cb_len(wbuf) > 0) {
+        size_t iov_bytes = 0;
+        int cnt = cb_peek_iov(wbuf, iov, KVS_CB_MAX_IOV, &iov_bytes);
+        if (cnt <= 0) break;
+
+        ssize_t ret;
+        if (cnt == 1) {
+            ret = send(fd, iov[0].iov_base, iov[0].iov_len, MSG_NOSIGNAL);
+        } else {
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov    = iov;
+            msg.msg_iovlen = (size_t)cnt;
+            ret = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        }
+
         if (ret > 0) {
-            sent += (size_t)ret;
+            total_sent += (size_t)ret;
+            cb_drain(wbuf, (size_t)ret);
             continue;
         }
         if (ret < 0 && errno == EINTR) continue;
@@ -74,14 +91,15 @@ static ssize_t fast_co_send(nty_schedule *sched, int fd, const void *buf, size_t
                 epoll_ctl(sched->poller_fd, EPOLL_CTL_MOD, fd, &ev);
                 continue;
             }
-            ssize_t tail = nty_send(fd, (const char *)buf + sent, len - sent, 0);
+            ssize_t tail = nty_send(fd, iov[0].iov_base, iov[0].iov_len, 0);
             if (tail <= 0) return -1;
-            sent += (size_t)tail;
+            total_sent += (size_t)tail;
+            cb_drain(wbuf, (size_t)tail);
             continue;
         }
         return -1;
     }
-    return (ssize_t)sent;
+    return (ssize_t)total_sent;
 }
 
 void server_reader(void *arg) {
@@ -96,55 +114,35 @@ void server_reader(void *arg) {
     ev.data.fd = fd;
     epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, fd, &ev);
 
-    int rsize = 65536, rlen = 0;
-    char *rbuf = (char *)malloc(rsize);
-    int wlen = 0, wsize = 8192;
-    char *wbuf = (char *)malloc(wsize);
-
-    if (!rbuf || !wbuf) {
-        free(rbuf);
-        free(wbuf);
-        if (fd >= 0 && fd < HOOK_MAX_FD) g_fd_co[fd] = NULL;
-        epoll_ctl(sched->poller_fd, EPOLL_CTL_DEL, fd, NULL);
-        nty_close(fd);
-        return;
-    }
+    kvs_chainbuf_t rbuf, wbuf;
+    cb_init(&rbuf, 65536);
+    cb_init(&wbuf, 8192);
 
     while (1) {
-        if (rsize - rlen < 16384) {
-            int nsize = rsize * 2;
-            char *p = (char *)realloc(rbuf, nsize);
-            if (!p) break;
-            rbuf = p;
-            rsize = nsize;
-        }
+        size_t avail = 0;
+        char *wp = cb_reserve_write(&rbuf, 16384, &avail);
+        if (!wp) break;
 
-        ssize_t ret = fast_co_recv(sched, fd, rbuf + rlen, rsize - rlen);
+        ssize_t ret = fast_co_recv(sched, fd, wp, avail);
         if (ret <= 0) break;
-        rlen += (int)ret;
+        cb_commit_write(&rbuf, (size_t)ret);
 
-        int consumed = kvs_handler(rbuf, rlen, &wbuf, &wlen, &wsize);
+        int consumed = kvs_handler(&rbuf, &wbuf);
         if (consumed < 0) {
-            if (wlen > 0) fast_co_send(sched, fd, wbuf, wlen);
+            if (cb_len(&wbuf) > 0) fast_co_send_cb(sched, fd, &wbuf);
             break;
         }
-        if (consumed > 0) {
-            rlen -= consumed;
-            if (rlen > 0) memmove(rbuf, rbuf + consumed, rlen);
-        }
 
-        /* always 策略必须在回包前落盘；everysec/no 及主从复制唤醒交给外层调度循环统一批量异步提交 */
+        /* always 策略必须在回包前落盘；everysec/no 交给事件循环非阻塞异步提交 */
         if (g_config.persistence == KVS_PERSIST_JOURNAL &&
             g_config.journal_fsync == JOURNAL_FSYNC_ALWAYS) {
             kvs_before_sleep();
         }
 
-        if (wlen > 0) {
-            ssize_t sent = fast_co_send(sched, fd, wbuf, wlen);
-            if (sent < (ssize_t)wlen) break;
-            wlen = 0;
+        if (cb_len(&wbuf) > 0) {
+            if (fast_co_send_cb(sched, fd, &wbuf) < 0 || cb_len(&wbuf) > 0) break;
         }
-        if (rlen == 0 && fd >= 0 && fd < HOOK_MAX_FD) {
+        if (cb_len(&rbuf) == 0 && fd >= 0 && fd < HOOK_MAX_FD) {
             g_fd_co[fd] = sched->curr_thread;
             nty_coroutine_yield(sched->curr_thread);
             g_fd_co[fd] = NULL;
@@ -155,8 +153,9 @@ void server_reader(void *arg) {
     epoll_ctl(sched->poller_fd, EPOLL_CTL_DEL, fd, NULL);
     LOG_DEBUG("client disconnected: fd=%d (ntyco coroutine)", fd);
     nty_close(fd);
-    free(rbuf);
-    free(wbuf);
+    kvs_conn_cleanup(&wbuf);
+    cb_free(&rbuf);
+    cb_free(&wbuf);
 }
 
 static const char *g_hook_ip = "0.0.0.0";

@@ -1,6 +1,7 @@
 #include "journal.h"
 #include "log.h"
 #include "liburing_compat.h"
+#include "chainbuf.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -308,26 +309,21 @@ int uring_patch_snapshot_inc(int fd, off_t tail_off, const void *tail_buf, size_
     return 0;
 }
 
-/* ---------------- 增量持久化 (Journal) 双缓冲 + io_uring ---------------- */
-
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-} jbuf_t;
+/* ---------------- 增量持久化 (Journal) 链式双缓冲 + io_uring（无组提交，来一条提交一条） ---------------- */
 
 static int  j_fd = -1;
 static int  j_policy = JOURNAL_FSYNC_EVERYSEC;
 static int  j_use_uring = 0;
 static struct io_uring j_ring;
 
-static jbuf_t j_active;
-static jbuf_t j_flight;
-static size_t j_flight_done;
-static off_t  j_flight_off;
-static int    j_write_inflight;
-static int    j_write_error;
-static struct iovec j_iov;
+static kvs_chainbuf_t j_active;
+static kvs_chainbuf_t j_flight;
+static struct iovec   j_iovs[KVS_CB_MAX_IOV];
+static size_t         j_flight_sub_len;
+static off_t          j_flight_off;
+static off_t          j_flight_cur_off;
+static int            j_write_inflight;
+static int            j_write_error;
 
 static off_t  j_file_end;
 static off_t  j_written;
@@ -335,16 +331,9 @@ static off_t  j_synced;
 static int    j_fsync_inflight;
 static off_t  j_fsync_target;
 static long long j_last_fsync_ms;
-static long long j_last_write_ms;
-
-#define J_BATCH_BYTES        65536
-#define J_BATCH_MAX_DELAY_MS 50
 
 static unsigned long long j_stat_commands, j_stat_writes, j_stat_fsyncs, j_stat_bytes;
-static uint32_t           j_running_crc32   = 0;
-static size_t             j_active_crc_done = 0;
-static unsigned int       j_poll_skip       = 0;
-static size_t             j_last_active_len = 0;
+static uint32_t           j_running_crc32 = 0;
 
 static long long now_ms(void) {
     struct timespec ts;
@@ -356,38 +345,21 @@ static long long now_ms(void) {
     return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
-static void journal_crc_catchup(void) {
-    if (j_active.len > j_active_crc_done) {
-        j_running_crc32 = kvs_crc32(j_running_crc32,
-                                    j_active.data + j_active_crc_done,
-                                    j_active.len - j_active_crc_done);
-        j_active_crc_done = j_active.len;
-    }
-}
-
-static int buf_append(jbuf_t *b, const char *data, size_t len) {
-    if (b->len + len > b->cap) {
-        size_t ncap = b->cap ? b->cap : 128 * 1024;
-        while (ncap < b->len + len) ncap *= 2;
-        char *p = (char *)realloc(b->data, ncap);
-        if (!p) return -1;
-        b->data = p;
-        b->cap = ncap;
-    }
-    memcpy(b->data + b->len, data, len);
-    b->len += len;
-    return 0;
-}
-
 static struct io_uring_sqe *submit_write(void) {
+    size_t sub_bytes = 0;
+    int cnt = cb_peek_iov(&j_flight, j_iovs, KVS_CB_MAX_IOV, &sub_bytes);
+    if (cnt <= 0 || sub_bytes == 0) {
+        j_flight_sub_len = 0;
+        return NULL;
+    }
     struct io_uring_sqe *sqe = io_uring_get_sqe(&j_ring);
     if (!sqe) {
         io_uring_submit(&j_ring);
         sqe = io_uring_get_sqe(&j_ring);
     }
-    j_iov.iov_base = j_flight.data + j_flight_done;
-    j_iov.iov_len  = j_flight.len - j_flight_done;
-    io_uring_prep_writev(sqe, j_fd, &j_iov, 1, j_flight_off + j_flight_done);
+    if (!sqe) return NULL;
+    j_flight_sub_len = sub_bytes;
+    io_uring_prep_writev(sqe, j_fd, j_iovs, (unsigned)cnt, j_flight_cur_off);
     io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_WRITE);
     j_write_inflight = 1;
     return sqe;
@@ -395,18 +367,12 @@ static struct io_uring_sqe *submit_write(void) {
 
 static struct io_uring_sqe *start_write_if_idle(void) {
     if (j_write_inflight) return NULL;
-    if (j_flight.len == 0) {
-        if (j_active.len == 0) return NULL;
-        journal_crc_catchup();
-        jbuf_t tmp = j_flight;
-        j_flight = j_active;
-        j_active = tmp;
-        j_active.len = 0;
-        j_active_crc_done = 0;
-        j_last_active_len = 0;
-        j_flight_done = 0;
-        j_flight_off = j_file_end;
-        j_file_end += j_flight.len;
+    if (cb_len(&j_flight) == 0) {
+        if (cb_len(&j_active) == 0) return NULL;
+        cb_swap(&j_flight, &j_active);
+        j_flight_off     = j_file_end;
+        j_flight_cur_off = j_file_end;
+        j_file_end      += (off_t)cb_len(&j_flight);
     }
     return submit_write();
 }
@@ -417,6 +383,7 @@ static void submit_fsync_to(off_t target) {
         io_uring_submit(&j_ring);
         sqe = io_uring_get_sqe(&j_ring);
     }
+    if (!sqe) return;
     io_uring_prep_fsync(sqe, j_fd, IORING_FSYNC_DATASYNC);
     io_uring_sqe_set_data(sqe, (void *)(uintptr_t)J_TAG_FSYNC);
     j_fsync_target = target;
@@ -436,16 +403,21 @@ static void handle_cqe(struct io_uring_cqe *cqe) {
             j_write_error = 1;
             return;
         }
-        j_write_error = 0;
-        j_flight_done += res;
-        j_stat_bytes += res;
-        if (j_flight_done < j_flight.len) {
-            submit_write();
+        if (res == 0 && cb_len(&j_flight) > 0) {
+            LOG_ERROR("journal write returned 0 bytes, will retry");
+            j_write_error = 1;
             return;
         }
-        j_written = j_flight_off + j_flight.len;
-        j_flight.len = 0;
-        j_flight_done = 0;
+        j_write_error = 0;
+        cb_drain(&j_flight, (size_t)res);
+        j_flight_cur_off += (off_t)res;
+        j_stat_bytes     += (unsigned long long)res;
+        if (cb_len(&j_flight) > 0) {
+            if (submit_write() != NULL) io_uring_submit(&j_ring);
+            return;
+        }
+        j_written = j_flight_cur_off;
+        j_flight_sub_len = 0;
         j_stat_writes++;
     } else if (tag == J_TAG_FSYNC) {
         j_fsync_inflight = 0;
@@ -480,31 +452,26 @@ static void reap_wait(void) {
 }
 
 static int sync_write_all(void) {
-    journal_crc_catchup();
-    size_t off = 0;
-    while (off < j_active.len) {
-        ssize_t n = pwrite(j_fd, j_active.data + off, j_active.len - off, j_file_end + off);
+    struct iovec iov[KVS_CB_MAX_IOV];
+    int did_write = 0;
+    while (cb_len(&j_active) > 0) {
+        size_t bytes = 0;
+        int cnt = cb_peek_iov(&j_active, iov, KVS_CB_MAX_IOV, &bytes);
+        if (cnt <= 0 || bytes == 0) break;
+        ssize_t n = pwritev(j_fd, iov, cnt, j_file_end);
         if (n < 0) {
             if (errno == EINTR) continue;
-            LOG_ERROR("journal pwrite failed: %s", strerror(errno));
-            break;
+            LOG_ERROR("journal pwritev failed: %s", strerror(errno));
+            return -1;
         }
-        off += n;
+        if (n == 0) return -1;
+        j_file_end   += (off_t)n;
+        j_written     = j_file_end;
+        j_stat_bytes += (unsigned long long)n;
+        cb_drain(&j_active, (size_t)n);
+        did_write = 1;
     }
-    j_file_end += off;
-    j_written = j_file_end;
-    j_stat_bytes += off;
-    if (off > 0) j_stat_writes++;
-    if (off < j_active.len) {
-        memmove(j_active.data, j_active.data + off, j_active.len - off);
-        j_active.len -= off;
-        j_active_crc_done = j_active.len;
-        j_last_active_len = j_active.len;
-        return -1;
-    }
-    j_active.len = 0;
-    j_active_crc_done = 0;
-    j_last_active_len = 0;
+    if (did_write) j_stat_writes++;
     return 0;
 }
 
@@ -521,47 +488,57 @@ static void sync_fsync(void) {
 static int sync_before_sleep(void) {
     long long now = now_ms();
     if (j_policy == JOURNAL_FSYNC_ALWAYS) {
-        if (j_active.len > 0) sync_write_all();
+        if (cb_len(&j_active) > 0) sync_write_all();
         if (j_written > j_synced) sync_fsync();
         return -1;
     }
 
-    int fsync_due = (j_policy == JOURNAL_FSYNC_EVERYSEC &&
-                     (j_written > j_synced || j_active.len > 0) &&
-                     now - j_last_fsync_ms >= 1000);
-    if (j_active.len >= J_BATCH_BYTES ||
-        (j_active.len > 0 && (fsync_due || now - j_last_write_ms >= J_BATCH_MAX_DELAY_MS))) {
+    if (cb_len(&j_active) > 0) {
         sync_write_all();
-        j_last_write_ms = now;
     }
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced &&
         now - j_last_fsync_ms >= 1000) {
         sync_fsync();
     }
 
-    int timeout = -1;
-    if (j_active.len > 0) {
-        long long wleft = J_BATCH_MAX_DELAY_MS - (now - j_last_write_ms);
-        timeout = (wleft > 0) ? (int)wleft : 1;
-    }
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
         long long fleft = 1000 - (now - j_last_fsync_ms);
-        int ft = (fleft > 0) ? (int)fleft : 1;
-        if (timeout < 0 || ft < timeout) timeout = ft;
+        return (fleft > 0) ? (int)fleft : 1;
     }
-    return timeout;
+    return -1;
+}
+
+/* 来一条立即提交一次异步 io_uring_submit（不囤积 64KB 延迟组提交，也不阻塞等 disk） */
+static void journal_submit_now(void) {
+    if (!j_use_uring) {
+        sync_write_all();
+        return;
+    }
+    reap();
+    if (!j_write_inflight && !j_write_error &&
+        (cb_len(&j_flight) > 0 || cb_len(&j_active) > 0)) {
+        if (start_write_if_idle() != NULL) {
+            io_uring_submit(&j_ring);
+        }
+    }
 }
 
 int journal_open(const char *path, int fsync_policy) {
     if (j_fd >= 0) return 0;
-    j_active_crc_done = 0;
-    j_flight_done     = 0;
-    j_poll_skip       = 0;
-    j_last_active_len = 0;
+    cb_init(&j_active, 16384);
+    cb_init(&j_flight, 16384);
+    j_flight_sub_len = 0;
+    j_flight_off     = 0;
+    j_flight_cur_off = 0;
+    j_write_inflight = 0;
+    j_write_error    = 0;
+    j_fsync_inflight = 0;
 
     j_fd = open(path, O_RDWR | O_CREAT, 0644);
     if (j_fd < 0) {
         LOG_ERROR("open journal %s failed: %s", path, strerror(errno));
+        cb_free(&j_active);
+        cb_free(&j_flight);
         return -1;
     }
     j_policy = fsync_policy;
@@ -583,7 +560,6 @@ int journal_open(const char *path, int fsync_policy) {
 
     j_written = j_synced = j_file_end;
     j_last_fsync_ms = now_ms();
-    j_last_write_ms = j_last_fsync_ms;
     j_stat_commands = j_stat_writes = j_stat_fsyncs = j_stat_bytes = 0;
     j_running_crc32 = 0;
 
@@ -599,27 +575,29 @@ int journal_open(const char *path, int fsync_policy) {
     int ret = getenv("KVS_DISABLE_IO_URING") ? -ENOSYS : io_uring_queue_init(64, &j_ring, 0);
     if (ret == 0) {
         j_use_uring = 1;
-        LOG_INFO("journal: %s opened, io_uring enabled, fsync=%s", path, journal_fsync_to_string(j_policy));
+        LOG_INFO("journal: %s opened, io_uring enabled (immediate submit), fsync=%s",
+                 path, journal_fsync_to_string(j_policy));
     } else {
         j_use_uring = 0;
-        LOG_WARN("journal: io_uring init failed (%s), fallback to pwrite+fdatasync, fsync=%s",
+        LOG_WARN("journal: io_uring init failed (%s), fallback to pwritev+fdatasync, fsync=%s",
                  strerror(-ret), journal_fsync_to_string(j_policy));
     }
     return 0;
 }
 
 /*
- * 增量持久化追加执行命令（纯 RESP 指令流 + 整文件累计 CRC32）
- * 保存格式：标准 RESP 指令（如 *3\r\n$3\r\nSET\r\n...），不再逐条加帧头
+ * 增量持久化追加执行命令（纯 RESP 指令流 + 整文件累计 CRC32，不做组提交，来一条提交一条）
  */
 void journal_feed(const char *data, size_t len) {
     if (j_fd < 0 || !data || len == 0) return;
 
-    if (buf_append(&j_active, data, len) < 0) {
-        LOG_ERROR("journal buffer malloc failed, %zu bytes dropped", len);
+    if (cb_append(&j_active, data, len) < 0) {
+        LOG_ERROR("journal chainbuf append failed, %zu bytes dropped", len);
         return;
     }
+    j_running_crc32 = kvs_crc32(j_running_crc32, data, len);
     j_stat_commands++;
+    journal_submit_now();
 }
 
 static inline int j_u64_to_dec(char *dst, size_t v) {
@@ -638,18 +616,13 @@ static inline int j_u64_to_dec(char *dst, size_t v) {
 void journal_feed_set(const char *key, size_t klen, const char *val, size_t vlen) {
     if (j_fd < 0 || !key || !val) return;
     size_t need = klen + vlen + 64;
-    if (j_active.len + need > j_active.cap) {
-        size_t ncap = j_active.cap ? j_active.cap : 128 * 1024;
-        while (ncap < j_active.len + need) ncap *= 2;
-        char *p = (char *)realloc(j_active.data, ncap);
-        if (!p) {
-            LOG_ERROR("journal buffer realloc failed, %zu bytes dropped", need);
-            return;
-        }
-        j_active.data = p;
-        j_active.cap = ncap;
+    size_t avail = 0;
+    char *base = cb_reserve_write(&j_active, need, &avail);
+    if (!base) {
+        LOG_ERROR("journal chainbuf reserve failed, %zu bytes dropped", need);
+        return;
     }
-    char *w = j_active.data + j_active.len;
+    char *w = base;
     memcpy(w, "*3\r\n$3\r\nSET\r\n$", 14);
     w += 14;
     w += j_u64_to_dec(w, klen);
@@ -663,33 +636,25 @@ void journal_feed_set(const char *key, size_t klen, const char *val, size_t vlen
     memcpy(w, val, vlen);
     w += vlen;
     *w++ = '\r'; *w++ = '\n';
-    j_active.len = (size_t)(w - j_active.data);
+    size_t written = (size_t)(w - base);
+    cb_commit_write(&j_active, written);
+    j_running_crc32 = kvs_crc32(j_running_crc32, base, written);
     j_stat_commands++;
+    journal_submit_now();
 }
 
 int journal_before_sleep(void) {
     if (j_fd < 0) return -1;
     if (!j_use_uring) return sync_before_sleep();
 
-    if (j_active.len == 0 && j_flight.len == 0 && !j_write_inflight && !j_fsync_inflight) {
+    if (cb_len(&j_active) == 0 && cb_len(&j_flight) == 0 && !j_write_inflight && !j_fsync_inflight) {
         if (j_policy != JOURNAL_FSYNC_EVERYSEC || j_written == j_synced) return -1;
-    }
-
-    /* 高频小包写入期间，无在途 I/O 且未满 64KB 时每 64 次直接返回，闲置唤醒（长度未变）立即检查刷盘 */
-    if (j_policy != JOURNAL_FSYNC_ALWAYS &&
-        !j_write_inflight && !j_fsync_inflight && !j_write_error &&
-        j_flight.len == 0 && j_active.len < J_BATCH_BYTES) {
-        if (j_active.len != j_last_active_len && (++j_poll_skip & 63) != 0) {
-            j_last_active_len = j_active.len;
-            return J_BATCH_MAX_DELAY_MS;
-        }
-        j_last_active_len = j_active.len;
     }
 
     reap();
 
     if (j_policy == JOURNAL_FSYNC_ALWAYS) {
-        if (j_active.len > 0 || j_flight.len > 0 || j_written > j_synced) journal_flush_all();
+        if (cb_len(&j_active) > 0 || cb_len(&j_flight) > 0 || j_written > j_synced) journal_flush_all();
         return -1;
     }
 
@@ -702,27 +667,20 @@ int journal_before_sleep(void) {
     }
 
     /* 背压保护：仅当积压缓冲超过 4MB 时才等待前一批 io_uring 写完成 */
-    if (j_write_inflight && j_active.len >= (4 * 1024 * 1024)) {
+    if (j_write_inflight && cb_len(&j_active) >= (4 * 1024 * 1024)) {
         while (j_write_inflight) reap_wait();
     }
 
-    int fsync_due = (j_policy == JOURNAL_FSYNC_EVERYSEC &&
-                     (j_written > j_synced || j_active.len > 0 || j_flight.len > 0) &&
-                     now - j_last_fsync_ms >= 1000);
-    int want_write = (j_flight.len > 0) ||
-                     (j_active.len >= J_BATCH_BYTES) ||
-                     (j_active.len > 0 && (fsync_due || now - j_last_write_ms >= J_BATCH_MAX_DELAY_MS));
-
-    if (want_write && start_write_if_idle() != NULL) {
-        io_uring_submit(&j_ring);
-        j_last_write_ms = now;
-    }
-    /* 顺手收割无需等待即可完成的 CQE，但不阻塞等待磁盘写完 */
-    reap();
-    if (!j_write_inflight && (j_flight.len > 0 || j_active.len >= J_BATCH_BYTES) &&
-        start_write_if_idle() != NULL) {
-        io_uring_submit(&j_ring);
-        j_last_write_ms = now;
+    if (!j_write_inflight && (cb_len(&j_flight) > 0 || cb_len(&j_active) > 0)) {
+        if (start_write_if_idle() != NULL) {
+            io_uring_submit(&j_ring);
+        }
+        reap();
+        if (!j_write_inflight && (cb_len(&j_flight) > 0 || cb_len(&j_active) > 0)) {
+            if (start_write_if_idle() != NULL) {
+                io_uring_submit(&j_ring);
+            }
+        }
     }
 
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && !j_fsync_inflight &&
@@ -733,13 +691,10 @@ int journal_before_sleep(void) {
 
     if (j_write_error) return 100;
     if (j_write_inflight || j_fsync_inflight) return 1;
-    if (j_active.len > 0) {
-        long long wleft = J_BATCH_MAX_DELAY_MS - (now - j_last_write_ms);
-        return wleft > 0 ? (int)wleft : 1;
-    }
+    if (cb_len(&j_active) > 0 || cb_len(&j_flight) > 0) return 1;
     if (j_policy == JOURNAL_FSYNC_EVERYSEC && j_written > j_synced) {
         long long left = 1000 - (now - j_last_fsync_ms);
-        return left > 0 ? (int)left : 0;
+        return left > 0 ? (int)left : 1;
     }
     return -1;
 }
@@ -755,33 +710,34 @@ int journal_flush_all(void) {
 
     while (j_write_inflight || j_fsync_inflight) reap_wait();
     int retries = 0;
-    while ((j_active.len > 0 || j_flight.len > 0) && retries < 3) {
+    while ((cb_len(&j_active) > 0 || cb_len(&j_flight) > 0) && retries < 3) {
         struct io_uring_sqe *w = start_write_if_idle();
-        if (w) {
+        if (w && cb_len(&j_flight) == j_flight_sub_len && cb_len(&j_active) == 0) {
             w->flags |= IOSQE_IO_LINK;
-            submit_fsync_to(j_flight_off + j_flight.len);
+            submit_fsync_to(j_flight_cur_off + (off_t)j_flight_sub_len);
         }
         while (j_write_inflight || j_fsync_inflight) reap_wait();
-        if (j_write_error) retries++;
+        if (j_write_error) {
+            j_write_error = 0;
+            retries++;
+        }
     }
     if (j_written > j_synced) {
         submit_fsync();
         while (j_fsync_inflight) reap_wait();
     }
-    return (j_active.len == 0 && j_flight.len == 0) ? 0 : -1;
+    return (cb_len(&j_active) == 0 && cb_len(&j_flight) == 0) ? 0 : -1;
 }
 
 void journal_close(void) {
     if (j_fd < 0) return;
 
-    journal_crc_catchup();
-    /* 在文件尾部追加整文件 CRC32 校验尾部（#CRC32:<8位十六进制>\r\n） */
-    if (j_file_end > 0 || j_active.len > 0 || j_flight.len > 0) {
+    /* 在文件尾部追加整文件 CRC32 校验尾部（#CRC32:<8位十六进制>\r\n），该尾部本身不计入 running_crc32 */
+    if (j_file_end > 0 || cb_len(&j_active) > 0 || cb_len(&j_flight) > 0) {
         char ftr[32];
         int flen = snprintf(ftr, sizeof(ftr), "#CRC32:%08x\r\n", j_running_crc32);
         if (flen > 0) {
-            buf_append(&j_active, ftr, (size_t)flen);
-            j_active_crc_done = j_active.len;
+            cb_append(&j_active, ftr, (size_t)flen);
         }
     }
 
@@ -791,26 +747,24 @@ void journal_close(void) {
     if (j_use_uring) io_uring_queue_exit(&j_ring);
     close(j_fd);
     j_fd = -1;
-    free(j_active.data);
-    free(j_flight.data);
-    memset(&j_active, 0, sizeof(j_active));
-    memset(&j_flight, 0, sizeof(j_flight));
-    j_last_write_ms = 0;
-    j_active_crc_done = 0;
-    j_flight_done = 0;
-    j_poll_skip = 0;
-    j_last_active_len = 0;
+    cb_free(&j_active);
+    cb_free(&j_flight);
+    j_flight_sub_len = 0;
+    j_flight_off     = 0;
+    j_flight_cur_off = 0;
+    j_write_inflight = 0;
+    j_fsync_inflight = 0;
+    j_write_error    = 0;
 }
 
 void journal_get_stats(journal_stats_t *st) {
-    journal_crc_catchup();
     memset(st, 0, sizeof(*st));
     st->io_uring       = j_use_uring;
     st->commands       = j_stat_commands;
     st->writes         = j_stat_writes;
     st->fsyncs         = j_stat_fsyncs;
     st->bytes_written  = j_stat_bytes;
-    st->pending_bytes  = j_active.len + (j_flight.len > j_flight_done ? (j_flight.len - j_flight_done) : 0);
+    st->pending_bytes  = cb_len(&j_active) + cb_len(&j_flight);
     st->unsynced_bytes = (j_written > j_synced) ? (unsigned long long)(j_written - j_synced) : 0;
     st->running_crc32  = j_running_crc32;
 }

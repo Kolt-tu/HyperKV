@@ -149,33 +149,17 @@ static int engine_id_from_op(const char *op) {
  * ===================================================================== */
 
 typedef struct {
-    char **buf;
-    int   *len;
-    int   *cap;
+    kvs_chainbuf_t *cb;
 } kvs_out_t;
 
-static int out_reserve(kvs_out_t *o, int need) {
-    if (!o || !o->buf) return 0;
-    if (*o->len + need <= *o->cap) return 0;
-    int ncap = *o->cap > 0 ? *o->cap : 1024;
-    while (ncap < *o->len + need) ncap *= 2;
-    char *p = (char *)realloc(*o->buf, ncap);
-    if (!p) return -1;
-    *o->buf = p;
-    *o->cap = ncap;
-    return 0;
-}
-
 static void out_raw(kvs_out_t *o, const char *s, int n) {
-    if (!o || !o->buf || n <= 0) return;
-    if (out_reserve(o, n) < 0) return;
-    memcpy(*o->buf + *o->len, s, n);
-    *o->len += n;
+    if (!o || !o->cb || n <= 0) return;
+    cb_append(o->cb, s, (size_t)n);
 }
 
 static void out_fmt(kvs_out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void out_fmt(kvs_out_t *o, const char *fmt, ...) {
-    if (!o || !o->buf) return;
+    if (!o || !o->cb) return;
     char tmp[256];
     va_list ap;
     va_start(ap, fmt);
@@ -187,25 +171,26 @@ static void out_fmt(kvs_out_t *o, const char *fmt, ...) {
 }
 
 static void out_status(kvs_out_t *o, const char *s) {
-    if (!o || !o->buf || !s) return;
+    if (!o || !o->cb || !s) return;
     if (s[0] == 'O' && s[1] == 'K' && s[2] == '\0') {
-        out_raw(o, "+OK\r\n", 5);
+        cb_append(o->cb, "+OK\r\n", 5);
         return;
     }
     int n = (int)strlen(s);
-    if (out_reserve(o, n + 3) < 0) return;
-    char *dst = *o->buf + *o->len;
+    size_t avail = 0;
+    char *dst = cb_reserve_write(o->cb, (size_t)(n + 3), &avail);
+    if (!dst) return;
     dst[0] = '+';
-    memcpy(dst + 1, s, n);
+    memcpy(dst + 1, s, (size_t)n);
     dst[1 + n] = '\r';
     dst[2 + n] = '\n';
-    *o->len += n + 3;
+    cb_commit_write(o->cb, (size_t)(n + 3));
 }
 static void out_error(kvs_out_t *o, const char *s)  { out_fmt(o, "-%s\r\n", s); }
 static void out_int(kvs_out_t *o, long long v)      { out_fmt(o, ":%lld\r\n", v); }
 static void out_null(kvs_out_t *o)                  { out_raw(o, "$-1\r\n", 5); }
 static void out_bulk(kvs_out_t *o, const char *s, int n) {
-    if (!o || !o->buf || n < 0) return;
+    if (!o || !o->cb || n < 0) return;
     char hdr[32];
     int hlen = 0;
     hdr[hlen++] = '$';
@@ -222,14 +207,15 @@ static void out_bulk(kvs_out_t *o, const char *s, int n) {
     }
     hdr[hlen++] = '\r';
     hdr[hlen++] = '\n';
-    int total = hlen + n + 2;
-    if (out_reserve(o, total) < 0) return;
-    char *dst = *o->buf + *o->len;
-    memcpy(dst, hdr, hlen);
-    if (n > 0) memcpy(dst + hlen, s, n);
+    size_t total = (size_t)hlen + (size_t)n + 2;
+    size_t avail = 0;
+    char *dst = cb_reserve_write(o->cb, total, &avail);
+    if (!dst) return;
+    memcpy(dst, hdr, (size_t)hlen);
+    if (n > 0) memcpy(dst + hlen, s, (size_t)n);
     dst[hlen + n] = '\r';
     dst[hlen + n + 1] = '\n';
-    *o->len += total;
+    cb_commit_write(o->cb, total);
 }
 
 /* =====================================================================
@@ -731,7 +717,7 @@ int per_load_snapshot(void) {
         if (copy) {
             memcpy(copy, base, file_size);
             copy[file_size] = '\0';
-            kvs_protocol(copy, (int)file_size, NULL, NULL, NULL);
+            kvs_protocol_mem(copy, (int)file_size);
             free(copy);
         }
         gettimeofday(&t1, NULL);
@@ -821,7 +807,7 @@ int journal_replay(void) {
     g_replayed_cmds = 0;
 
     while (pos < payload_len) {
-        int consumed = kvs_protocol((char *)base + pos, (int)(payload_len - pos), NULL, NULL, NULL);
+        int consumed = kvs_protocol_mem((char *)base + pos, (int)(payload_len - pos));
         if (consumed <= 0) {
             if (pos < payload_len) {
                 LOG_WARN("journal %s: truncated incomplete command at tail offset %zu (%zu bytes remaining), ignored",
@@ -849,7 +835,13 @@ int journal_replay(void) {
 }
 
 static int g_ebpf_sync_active = 0;
-static char **g_ebpf_slave_wbuf = NULL;
+static kvs_chainbuf_t *g_ebpf_slave_wbuf = NULL;
+
+void kvs_conn_cleanup(kvs_chainbuf_t *wbuf) {
+    if (wbuf && g_ebpf_slave_wbuf == wbuf) {
+        g_ebpf_slave_wbuf = NULL;
+    }
+}
 
 static inline void propagate(const char *cmd, const char *key, const char *value) {
     if (flag_load || g_config.role != KVS_ROLE_MASTER) return;
@@ -901,7 +893,7 @@ static inline void propagate_set(const char *key, int klen, const char *value, i
 
 static inline bool readonly_reject(kvs_out_t *o) {
     if (g_config.role == KVS_ROLE_SLAVE && !tl_repl_apply &&
-        !(o && g_ebpf_slave_wbuf && o->buf == g_ebpf_slave_wbuf)) {
+        !(o && g_ebpf_slave_wbuf && o->cb == g_ebpf_slave_wbuf)) {
         out_error(o, "READONLY You can't write against a read only replica.");
         return true;
     }
@@ -1270,7 +1262,7 @@ static void kvs_execute(int argc, char **argv, int *argl, kvs_out_t *o) {
             int on = atoi(argv[2]) ? 1 : 0;
             __atomic_store_n(&g_ebpf_sync_active, on, __ATOMIC_RELAXED);
             if (g_config.role == KVS_ROLE_SLAVE) {
-                g_ebpf_slave_wbuf = (on && o) ? o->buf : NULL;
+                g_ebpf_slave_wbuf = (on && o) ? o->cb : NULL;
             }
             LOG_INFO("ebpf_sync replication mode %s", on ? "ENABLED" : "DISABLED");
         }
@@ -1360,16 +1352,143 @@ static int parse_inline(char *msg, int length, int *argc, char **argv, int *argl
     return consumed;
 }
 
-int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
-    kvs_out_t out = { wbuf, wlen, wsize };
-    kvs_out_t *o = wbuf ? &out : NULL;
+typedef struct {
+    const kvs_cb_node_t *node;
+    size_t               off;
+    size_t               consumed;
+} cb_cursor_t;
+
+static void cb_cur_init(cb_cursor_t *cur, const kvs_chainbuf_t *cb) {
+    const kvs_cb_node_t *n = cb ? cb->head : NULL;
+    while (n && n->rpos == n->wpos) n = n->next;
+    cur->node     = n;
+    cur->off      = n ? n->rpos : 0;
+    cur->consumed = 0;
+}
+
+static int cb_cur_getc(cb_cursor_t *cur, unsigned char *ch) {
+    while (cur->node && cur->off >= cur->node->wpos) {
+        cur->node = cur->node->next;
+        cur->off  = cur->node ? cur->node->rpos : 0;
+    }
+    if (!cur->node) return 0;
+    *ch = (unsigned char)cur->node->data[cur->off++];
+    cur->consumed++;
+    return 1;
+}
+
+static int cb_cur_skip(cb_cursor_t *cur, size_t n) {
+    while (n > 0) {
+        while (cur->node && cur->off >= cur->node->wpos) {
+            cur->node = cur->node->next;
+            cur->off  = cur->node ? cur->node->rpos : 0;
+        }
+        if (!cur->node) return 0;
+        size_t avail = cur->node->wpos - cur->off;
+        size_t step  = (n < avail) ? n : avail;
+        cur->off      += step;
+        cur->consumed += step;
+        n             -= step;
+    }
+    return 1;
+}
+
+static int cb_cur_read_int(cb_cursor_t *cur, long long *out) {
+    unsigned char c;
+    if (!cb_cur_getc(cur, &c)) return 0;
+    int neg = 0;
+    long long v = 0;
+    int digits = 0;
+    if (c == '-') {
+        neg = 1;
+        if (!cb_cur_getc(cur, &c)) return 0;
+    }
+    while (c != '\r') {
+        if (c < '0' || c > '9') return -1;
+        v = v * 10 + (c - '0');
+        digits++;
+        if (v > (long long)KVS_MAX_BULK_LEN * 4) return -1;
+        if (!cb_cur_getc(cur, &c)) return 0;
+    }
+    if (digits == 0) return -1;
+    if (!cb_cur_getc(cur, &c)) return 0;
+    if (c != '\n') return -1;
+    *out = neg ? -v : v;
+    return 1;
+}
+
+/* 零拷贝跨节点预扫描：1=完整命令并输出长度 *out_len，0=半包待收，-1=协议格式错误 */
+static int cb_peek_resp_cmd(const kvs_chainbuf_t *cb, size_t *out_len) {
+    cb_cursor_t cur;
+    cb_cur_init(&cur, cb);
+    unsigned char first;
+    if (!cb_cur_getc(&cur, &first)) return 0;
+
+    if (first == '*') {
+        long long n = 0;
+        int rc = cb_cur_read_int(&cur, &n);
+        if (rc <= 0) return rc;
+        if (n <= 0) {
+            *out_len = cur.consumed;
+            return 1;
+        }
+        if (n > KVS_MAX_ARGS) return -1;
+
+        for (long long i = 0; i < n; i++) {
+            unsigned char ch;
+            if (!cb_cur_getc(&cur, &ch)) return 0;
+            if (ch != '$') return -1;
+
+            long long len = 0;
+            rc = cb_cur_read_int(&cur, &len);
+            if (rc <= 0) return rc;
+            if (len < 0 || len > KVS_MAX_BULK_LEN) return -1;
+
+            if (!cb_cur_skip(&cur, (size_t)len)) return 0;
+
+            unsigned char cr, lf;
+            if (!cb_cur_getc(&cur, &cr)) return 0;
+            if (cr != '\r') return -1;
+            if (!cb_cur_getc(&cur, &lf)) return 0;
+            if (lf != '\n') return -1;
+        }
+        *out_len = cur.consumed;
+        return 1;
+    }
+
+    size_t scanned = 1;
+    if (first == '\n') {
+        *out_len = 1;
+        return 1;
+    }
+    const kvs_cb_node_t *node = cur.node;
+    size_t off = cur.off;
+    while (node) {
+        if (off < node->wpos) {
+            size_t avail = node->wpos - off;
+            const char *nl = (const char *)memchr(node->data + off, '\n', avail);
+            if (nl) {
+                size_t delta = (size_t)(nl - (node->data + off)) + 1;
+                if (scanned + delta - 1 > KVS_MAX_INLINE_LEN) return -1;
+                *out_len = scanned + delta;
+                return 1;
+            }
+            scanned += avail;
+            if (scanned > KVS_MAX_INLINE_LEN) return -1;
+        }
+        node = node->next;
+        off  = node ? node->rpos : 0;
+    }
+    return (scanned > KVS_MAX_INLINE_LEN) ? -1 : 0;
+}
+
+static int kvs_protocol_span(char *msg, int length, kvs_out_t *o, kvs_chainbuf_t *wbuf, int *locked) {
     if (!msg || length <= 0) return 0;
 
     static __thread char *argv[KVS_MAX_ARGS];
     static __thread int   argl[KVS_MAX_ARGS];
 
     int pos = 0;
-    int locked = 0;
     while (pos < length) {
         int argc = 0;
         int n;
@@ -1379,7 +1498,6 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
 
         if (n == 0) break;
         if (n < 0) {
-            if (locked) pthread_mutex_unlock(&g_data_lock);
             out_error(o, "ERR Protocol error");
             return -1;
         }
@@ -1395,20 +1513,81 @@ int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize) {
                 else if (argc == 2) out_bulk(o, argv[1], argl[1]);
                 else wrong_args(o, c0);
             } else {
-                if (!locked) {
+                if (!*locked) {
                     pthread_mutex_lock(&g_data_lock);
-                    locked = 1;
+                    *locked = 1;
                 }
                 int is_ebpf_stream = (g_config.role == KVS_ROLE_SLAVE && g_ebpf_slave_wbuf &&
                                       wbuf == g_ebpf_slave_wbuf && strcasecmp(c0, "REPLCONF") != 0);
-                int saved_wlen = wlen ? *wlen : 0;
-                kvs_execute(argc, argv, argl, o);
-                if (is_ebpf_stream && wlen) *wlen = saved_wlen;
+                if (is_ebpf_stream) {
+                    int saved_repl = tl_repl_apply;
+                    tl_repl_apply = 1;
+                    kvs_execute(argc, argv, argl, NULL);
+                    tl_repl_apply = saved_repl;
+                } else {
+                    kvs_execute(argc, argv, argl, o);
+                }
             }
         }
     }
-    if (locked) pthread_mutex_unlock(&g_data_lock);
     return pos;
+}
+
+int kvs_protocol_cb(kvs_chainbuf_t *rbuf, kvs_chainbuf_t *wbuf) {
+    if (!rbuf || cb_len(rbuf) == 0) return 0;
+    kvs_out_t out = { wbuf };
+    kvs_out_t *o = wbuf ? &out : NULL;
+
+    size_t total_consumed = 0;
+    int locked = 0;
+
+    while (cb_len(rbuf) > 0) {
+        size_t span_len = 0;
+        char *span = cb_first_span(rbuf, &span_len);
+        if (!span || span_len == 0) break;
+
+        /* 长度超出 31 位范围时限定每次解析上限 */
+        int parse_len = (span_len > (size_t)0x3fffffff) ? 0x3fffffff : (int)span_len;
+        int n = kvs_protocol_span(span, parse_len, o, wbuf, &locked);
+        if (n < 0) {
+            if (locked) pthread_mutex_unlock(&g_data_lock);
+            return -1;
+        }
+        if (n > 0) {
+            cb_drain(rbuf, (size_t)n);
+            total_consumed += (size_t)n;
+            continue;
+        }
+
+        /* 当前首分片未构成完整命令：若所有未读字节均已位于该分片则确认为半包等待续传 */
+        if (span_len == cb_len(rbuf)) break;
+
+        /* 命令横跨多个链式节点：先只读探测完整指令长度，足够时再一次性 pullup 线性化 */
+        size_t cmd_len = 0;
+        int pk = cb_peek_resp_cmd(rbuf, &cmd_len);
+        if (pk < 0) {
+            if (locked) pthread_mutex_unlock(&g_data_lock);
+            out_error(o, "ERR Protocol error");
+            return -1;
+        }
+        if (pk == 0) break;
+
+        if (!cb_pullup(rbuf, cmd_len)) {
+            if (locked) pthread_mutex_unlock(&g_data_lock);
+            out_error(o, "ERR Out of memory");
+            return -1;
+        }
+    }
+
+    if (locked) pthread_mutex_unlock(&g_data_lock);
+    return (total_consumed > (size_t)0x7fffffff) ? 0x7fffffff : (int)total_consumed;
+}
+
+int kvs_protocol_mem(char *msg, int length) {
+    int locked = 0;
+    int n = kvs_protocol_span(msg, length, NULL, NULL, &locked);
+    if (locked) pthread_mutex_unlock(&g_data_lock);
+    return n;
 }
 
 int init_kvengine(void) {
@@ -1469,7 +1648,6 @@ static void kvs_shutdown(int signum) {
     if (g_config.role == KVS_ROLE_SLAVE) {
         /* 从机不写本地持久化文件 */
     } else {
-        repl_flush_stage_locked();
         if (g_config.persistence == KVS_PERSIST_SNAPSHOT) {
             /* King演示规范：只做收到save指令保存，不做退出保存 */ // per_save_snapshot();
         } else {
@@ -1554,16 +1732,16 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     if (g_config.network == KVS_NET_REACTOR) {
-        reactor_main(g_config.bind, g_config.port, kvs_protocol);
+        reactor_main(g_config.bind, g_config.port, kvs_protocol_cb);
     } else if (g_config.network == KVS_NET_URING) {
-        uring_main(g_config.bind, g_config.port, kvs_protocol);
+        uring_main(g_config.bind, g_config.port, kvs_protocol_cb);
     } else {
 #if HOOK_MAIN
-        hook_main(g_config.bind, g_config.port, kvs_protocol);
+        hook_main(g_config.bind, g_config.port, kvs_protocol_cb);
 #elif REACTOR_MAIN
-        reactor_main(g_config.bind, g_config.port, kvs_protocol);
+        reactor_main(g_config.bind, g_config.port, kvs_protocol_cb);
 #elif URING_MAIN
-        uring_main(g_config.bind, g_config.port, kvs_protocol);
+        uring_main(g_config.bind, g_config.port, kvs_protocol_cb);
 #endif
     }
     return 0;

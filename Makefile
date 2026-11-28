@@ -4,7 +4,7 @@ TARGET = kvstore
 TESTCASE = Testcase
 EBPF_TARGET = ebpf_sync
 
-SRCS = kvstore.c replication.c hook_tcpserver.c uring_tcp_server.c reactor.c kvs_array.c kvs_rbtree.c kvs_hash.c kvs_skiptable.c mempool.c config.c log.c journal.c
+SRCS = kvstore.c replication.c hook_tcpserver.c uring_tcp_server.c reactor.c kvs_array.c kvs_rbtree.c kvs_hash.c kvs_skiptable.c mempool.c config.c log.c journal.c chainbuf.c
 INC = -I ./submodule/core -I. -I/usr/include
 
 # 自动检测系统是否已安装 liburing 与 libjemalloc（若未安装则自动使用内置兼容层）
@@ -33,8 +33,8 @@ $(TARGET): $(SRCS) submodule/libntyco.a
 $(TESTCASE): tests/Testcase.c
 	$(CC) $(CFLAGS) -o $(TESTCASE) tests/Testcase.c -lpthread
 
-$(EBPF_TARGET): ebpf_sync.c
-	$(CC) $(CFLAGS) -o $(EBPF_TARGET) ebpf_sync.c -lpthread
+$(EBPF_TARGET): ebpf_sync.c chainbuf.c
+	$(CC) $(CFLAGS) -o $(EBPF_TARGET) ebpf_sync.c chainbuf.c -lpthread
 
 ebpf: $(EBPF_TARGET)
 

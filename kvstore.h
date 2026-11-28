@@ -21,8 +21,6 @@
 #include "log.h"
 #include "journal.h"
 
-int kvs_protocol(char *msg, int length, char **wbuf, int *wlen, int *wsize);
-
 /* 遍历所有数据：op 为恢复该数据用的命令名（SET/RSET/HSET/SSET） */
 typedef void (*kvs_visit_fn)(const char *op, const char *key, const char *value, void *arg);
 void kvs_foreach(kvs_visit_fn fn, void *arg);

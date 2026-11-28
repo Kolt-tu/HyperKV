@@ -13,21 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sched.h>
-#include <time.h>
 #include <sys/time.h>
-
-#define REPL_WAKE_BATCH_BYTES  65536
-#define REPL_WAKE_MAX_DELAY_MS 25
-
-static long long repl_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0) {
-        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-    }
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000LL;
-}
 
 pthread_mutex_t g_data_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -39,27 +25,6 @@ __thread int tl_repl_apply = 0;
 
 #define REPL_MAX_SLAVES       16
 #define REPL_OUTPUT_LIMIT     (512UL * 1024 * 1024)   // 从机积压超过 512MB 就断开它（防止慢从机拖垮主机内存）
-
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-    size_t pos;      // 已发送到的位置
-} rbuf_t;
-
-static int rbuf_append(rbuf_t *b, const char *data, size_t len) {
-    if (b->len + len > b->cap) {
-        size_t ncap = b->cap ? b->cap : 128 * 1024;
-        while (ncap < b->len + len) ncap *= 2;
-        char *p = realloc(b->data, ncap);
-        if (!p) return -1;
-        b->data = p;
-        b->cap = ncap;
-    }
-    memcpy(b->data + b->len, data, len);
-    b->len += len;
-    return 0;
-}
 
 static void set_nodelay_nonblock(int fd, int nonblock) {
     int one = 1;
@@ -81,9 +46,9 @@ typedef struct {
     char   inbuf[64];
     int    inlen;
 
-    // 双缓冲：主线程往 pending 追加（持有 g_slaves_lock），复制线程从 sending 发送（不加锁）
-    rbuf_t pending;
-    rbuf_t sending;
+    // 链式双缓冲：主线程往 pending 追加（持有 g_slaves_lock），复制线程从 sending 发送（不加锁）
+    kvs_chainbuf_t pending;
+    kvs_chainbuf_t sending;
 
     int    in_sync;                 // 快照还没发完
     size_t snapshot_left;           // 快照还剩多少字节没发
@@ -97,11 +62,6 @@ typedef struct {
 static repl_slave_t     g_slaves[REPL_MAX_SLAVES];
 static pthread_mutex_t  g_slaves_lock = PTHREAD_MUTEX_INITIALIZER;
 static int              g_online_slaves = 0;       // 修改在 g_slaves_lock 内，repl_feed 无锁快速读取
-static int              g_need_wake = 0;          // 本轮事件循环有新数据要发，由 repl_before_sleep 统一唤醒复制线程
-static long long        g_last_wake_ms = 0;
-static rbuf_t           g_stage = {0};             // 主线程暂存写缓冲（受 g_data_lock 保护，批量刷入从机队列）
-static unsigned int     r_poll_skip = 0;
-static size_t           r_last_stage_len = 0;
 static int g_repl_epfd = -1, g_repl_wakefd = -1, g_repl_listenfd = -1;
 
 #define TAG_LISTEN  (-1)
@@ -123,48 +83,37 @@ static void slave_close(int idx, const char *reason) {
 
     pthread_mutex_lock(&g_slaves_lock);
     if (s->state == SLAVE_ONLINE) ATOMIC_ADD(g_online_slaves, -1);
-    free(s->pending.data);
-    free(s->sending.data);
+    cb_free(&s->pending);
+    cb_free(&s->sending);
     memset(s, 0, sizeof(*s));
     pthread_mutex_unlock(&g_slaves_lock);
 }
 
-// 主线程调用（持有 g_data_lock）：把一条写命令追加给所有在线从机
-// 只追加到内存，不做系统调用；唤醒复制线程放到 repl_before_sleep 里每轮事件循环做一次（批量）
 int repl_has_slaves(void) {
     return ATOMIC_GET(g_online_slaves) > 0;
 }
 
-// 将暂存缓冲刷入所有在线从机队列（调用方必须同时持有 g_data_lock 与 g_slaves_lock）
-static void repl_drain_stage_both_locked(void) {
-    if (g_stage.len == 0) return;
+// 主线程调用：不做组提交囤积，来一条写命令立即追加给在线从机并立刻 eventfd 唤醒复制线程
+void repl_feed(const char *data, size_t len) {
+    if (ATOMIC_GET(g_online_slaves) == 0 || !data || len == 0) return;
+
     int woke_any = 0;
+    pthread_mutex_lock(&g_slaves_lock);
     for (int i = 0; i < REPL_MAX_SLAVES; i++) {
         repl_slave_t *s = &g_slaves[i];
         if (s->state != SLAVE_ONLINE || ATOMIC_GET(s->want_close)) continue;
-        if (rbuf_append(&s->pending, g_stage.data, g_stage.len) < 0 || s->pending.len > REPL_OUTPUT_LIMIT) {
+        if (cb_append(&s->pending, data, len) < 0 || cb_len(&s->pending) > REPL_OUTPUT_LIMIT) {
             ATOMIC_SET(s->want_close, 1);
         }
         if (s->in_sync) s->writes_during_sync++;
         woke_any = 1;
     }
-    ATOMIC_SET(g_stage.len, 0);
-    ATOMIC_SET(r_last_stage_len, 0);
-    if (woke_any) ATOMIC_SET(g_need_wake, 1);
-}
-
-void repl_flush_stage_locked(void) {
-    if (g_stage.len == 0) return;
-    pthread_mutex_lock(&g_slaves_lock);
-    repl_drain_stage_both_locked();
     pthread_mutex_unlock(&g_slaves_lock);
-}
 
-void repl_feed(const char *data, size_t len) {
-    if (ATOMIC_GET(g_online_slaves) == 0) return;
-    if (rbuf_append(&g_stage, data, len) < 0) return;
-    if (g_stage.len >= REPL_WAKE_BATCH_BYTES) {
-        repl_flush_stage_locked();
+    if (woke_any && g_repl_wakefd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(g_repl_wakefd, &one, sizeof(one));
+        (void)r;
     }
 }
 
@@ -184,15 +133,11 @@ static inline int r_u64_to_dec(char *dst, size_t v) {
 void repl_feed_set(const char *key, size_t klen, const char *val, size_t vlen) {
     if (ATOMIC_GET(g_online_slaves) == 0 || !key || !val) return;
     size_t need = klen + vlen + 64;
-    if (g_stage.len + need > g_stage.cap) {
-        size_t ncap = g_stage.cap ? g_stage.cap : 128 * 1024;
-        while (ncap < g_stage.len + need) ncap *= 2;
-        char *p = realloc(g_stage.data, ncap);
-        if (!p) return;
-        g_stage.data = p;
-        g_stage.cap = ncap;
-    }
-    char *w = g_stage.data + g_stage.len;
+    char sbuf[4096];
+    char *buf = (need <= sizeof(sbuf)) ? sbuf : (char *)malloc(need);
+    if (!buf) return;
+
+    char *w = buf;
     memcpy(w, "*3\r\n$3\r\nSET\r\n$", 14);
     w += 14;
     w += r_u64_to_dec(w, klen);
@@ -206,58 +151,27 @@ void repl_feed_set(const char *key, size_t klen, const char *val, size_t vlen) {
     memcpy(w, val, vlen);
     w += vlen;
     *w++ = '\r'; *w++ = '\n';
-    ATOMIC_SET(g_stage.len, (size_t)(w - g_stage.data));
-    if (g_stage.len >= REPL_WAKE_BATCH_BYTES) {
-        repl_flush_stage_locked();
-    }
+
+    repl_feed(buf, (size_t)(w - buf));
+    if (buf != sbuf) free(buf);
 }
 
-// 主线程每轮事件循环调用一次：积攒到批次阈值或超过最大延迟后唤醒复制线程发送（减少锁竞争、eventfd 与网卡小包中断）
 int repl_before_sleep(void) {
-    size_t slen = ATOMIC_GET(g_stage.len);
-    int nw = ATOMIC_GET(g_need_wake);
-    if (slen == 0 && !nw) return -1;
-
-    if (!nw && slen < REPL_WAKE_BATCH_BYTES) {
-        if (slen != ATOMIC_GET(r_last_stage_len) && (++r_poll_skip & 63) != 0) {
-            ATOMIC_SET(r_last_stage_len, slen);
-            return REPL_WAKE_MAX_DELAY_MS;
-        }
-        ATOMIC_SET(r_last_stage_len, slen);
-    }
-
-    long long now = repl_now_ms();
-    if (!nw && slen < REPL_WAKE_BATCH_BYTES && now - g_last_wake_ms < REPL_WAKE_MAX_DELAY_MS) {
-        long long left = REPL_WAKE_MAX_DELAY_MS - (now - g_last_wake_ms);
-        return left > 0 ? (int)left : 1;
-    }
-    if (slen > 0) {
-        pthread_mutex_lock(&g_data_lock);
-        repl_flush_stage_locked();
-        pthread_mutex_unlock(&g_data_lock);
-    }
-    if (ATOMIC_GET(g_need_wake)) {
-        ATOMIC_SET(g_need_wake, 0);
-        g_last_wake_ms = now;
-        uint64_t one = 1;
-        ssize_t n = write(g_repl_wakefd, &one, sizeof(one));
-        (void)n;
-    }
     return -1;
 }
 
-// kvs_foreach 的回调：把一条数据编码成 RESP 追加到缓冲区
+// kvs_foreach 的回调：把一条数据编码成 RESP 追加到链式缓冲区
 static void snapshot_visit(const char *op, const char *key, const char *value, void *arg) {
-    rbuf_t *b = (rbuf_t *)arg;
+    kvs_chainbuf_t *b = (kvs_chainbuf_t *)arg;
     char head[128];
     size_t lo = strlen(op), lk = strlen(key), lv = strlen(value);
     int n = snprintf(head, sizeof(head), "*3\r\n$%zu\r\n%s\r\n$%zu\r\n", lo, op, lk);
-    rbuf_append(b, head, n);
-    rbuf_append(b, key, lk);
+    cb_append(b, head, (size_t)n);
+    cb_append(b, key, lk);
     n = snprintf(head, sizeof(head), "\r\n$%zu\r\n", lv);
-    rbuf_append(b, head, n);
-    rbuf_append(b, value, lv);
-    rbuf_append(b, "\r\n", 2);
+    cb_append(b, head, (size_t)n);
+    cb_append(b, value, lv);
+    cb_append(b, "\r\n", 2);
 }
 
 // 复制线程：收到从机的 SYNC，生成快照并把从机标记为在线
@@ -266,18 +180,16 @@ static void slave_full_sync(int idx) {
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
 
-    // 加数据锁：先把暂存缓冲冲刷给已有在线从机，保证全量快照与增量流的严格顺序
+    // 加数据锁，确保快照时间点与后续增量流严格一致
     pthread_mutex_lock(&g_data_lock);
     pthread_mutex_lock(&g_slaves_lock);
 
-    repl_drain_stage_both_locked();
-
-    s->pending.len = 0;
+    cb_reset(&s->pending);
     kvs_foreach(snapshot_visit, &s->pending);
     const char *done = "*1\r\n$8\r\nSYNCDONE\r\n";
-    rbuf_append(&s->pending, done, strlen(done));
+    cb_append(&s->pending, done, strlen(done));
 
-    s->snapshot_bytes = s->snapshot_left = s->pending.len;
+    s->snapshot_bytes = s->snapshot_left = cb_len(&s->pending);
     s->in_sync = 1;
     s->state = SLAVE_ONLINE;
     ATOMIC_ADD(g_online_slaves, 1);
@@ -291,17 +203,18 @@ static void slave_full_sync(int idx) {
              (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000));
 }
 
-// 复制线程：尽可能多地发送；发不完就注册 EPOLLOUT 等下次
+// 复制线程：通过 scatter-gather (send/sendmsg) 尽可能多地发送；发不完就注册 EPOLLOUT 等下次
 static void slave_try_send(int idx) {
     repl_slave_t *s = &g_slaves[idx];
     if (s->state != SLAVE_ONLINE) return;
     if (ATOMIC_GET(s->want_close)) { slave_close(idx, "output buffer limit exceeded"); return; }
 
+    struct iovec iov[KVS_CB_MAX_IOV];
     while (1) {
-        if (s->sending.pos == s->sending.len) {
+        if (cb_len(&s->sending) == 0) {
             // sending 发完了，和 pending 交换（只在交换的瞬间加锁）
             pthread_mutex_lock(&g_slaves_lock);
-            if (s->pending.len == 0) {
+            if (cb_len(&s->pending) == 0) {
                 pthread_mutex_unlock(&g_slaves_lock);
                 if (s->epollout_armed) {
                     epoll_set(s->fd, idx, EPOLLIN, EPOLL_CTL_MOD);
@@ -309,19 +222,27 @@ static void slave_try_send(int idx) {
                 }
                 return;
             }
-            rbuf_t tmp = s->sending;
-            s->sending = s->pending;
-            s->pending = tmp;
-            s->pending.len = 0;
-            s->pending.pos = 0;
-            s->sending.pos = 0;
+            cb_swap(&s->sending, &s->pending);
             pthread_mutex_unlock(&g_slaves_lock);
         }
 
-        ssize_t n = send(s->fd, s->sending.data + s->sending.pos,
-                         s->sending.len - s->sending.pos, MSG_NOSIGNAL);
+        size_t iov_bytes = 0;
+        int cnt = cb_peek_iov(&s->sending, iov, KVS_CB_MAX_IOV, &iov_bytes);
+        if (cnt <= 0 || iov_bytes == 0) continue;
+
+        ssize_t n;
+        if (cnt == 1) {
+            n = send(s->fd, iov[0].iov_base, iov[0].iov_len, MSG_NOSIGNAL);
+        } else {
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov    = iov;
+            msg.msg_iovlen = (size_t)cnt;
+            n = sendmsg(s->fd, &msg, MSG_NOSIGNAL);
+        }
+
         if (n > 0) {
-            s->sending.pos += n;
+            cb_drain(&s->sending, (size_t)n);
             ATOMIC_ADD(s->sent_bytes, (unsigned long long)n);
             if (s->in_sync) {
                 s->snapshot_left -= ((size_t)n < s->snapshot_left) ? (size_t)n : s->snapshot_left;
@@ -394,6 +315,8 @@ static void master_accept(void) {
             memset(&g_slaves[idx], 0, sizeof(g_slaves[idx]));
             g_slaves[idx].state = SLAVE_WAIT_SYNC;
             g_slaves[idx].fd = fd;
+            cb_init(&g_slaves[idx].pending, 16384);
+            cb_init(&g_slaves[idx].sending, 16384);
             inet_ntop(AF_INET, &addr.sin_addr, g_slaves[idx].ip, sizeof(g_slaves[idx].ip));
             g_slaves[idx].port = ntohs(addr.sin_port);
         }
@@ -507,8 +430,8 @@ static int connect_master(void) {
 static void *slave_thread(void *arg) {
     (void)arg;
     tl_repl_apply = 1;               // 本线程执行的写命令来自主机
-    size_t cap = 1024 * 1024, len = 0;
-    char *buf = malloc(cap);
+    kvs_chainbuf_t recv_cb;
+    cb_init(&recv_cb, 65536);
     int fail_logged = 0;
 
     while (1) {
@@ -528,7 +451,7 @@ static void *slave_thread(void *arg) {
         pthread_mutex_unlock(&g_data_lock);
         ATOMIC_SET(g_sync_done, 0);
         ATOMIC_SET(g_link_up, 1);
-        len = 0;
+        cb_reset(&recv_cb);
         LOG_INFO("replication: connected to master %s:%d, full sync started", g_master_ip, g_master_port);
 
         if (send(fd, "SYNC\r\n", 6, MSG_NOSIGNAL) != 6) {
@@ -539,33 +462,31 @@ static void *slave_thread(void *arg) {
         }
 
         while (1) {
-            if (cap - len < 64 * 1024) {
-                cap *= 2;
-                char *p = realloc(buf, cap);
-                if (!p) break;
-                buf = p;
-            }
-            ssize_t n = recv(fd, buf + len, cap - len, 0);
+            size_t avail = 0;
+            char *wp = cb_reserve_write(&recv_cb, 16384, &avail);
+            if (!wp) break;
+
+            ssize_t n = recv(fd, wp, avail, 0);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
-            len += n;
+            cb_commit_write(&recv_cb, (size_t)n);
 
-            // 逐条执行（kvs_protocol 内部每条命令都会加 g_data_lock），不产生回复
-            int consumed = kvs_protocol(buf, (int)len, NULL, NULL, NULL);
+            // 逐条执行（kvs_protocol_cb 内部每条命令都会加 g_data_lock 并自动排空链式分片），不产生回复
+            int consumed = kvs_protocol_cb(&recv_cb, NULL);
             if (consumed < 0) {
                 LOG_ERROR("replication: protocol error from master");
                 break;
             }
             ATOMIC_ADD(g_applied_bytes, (unsigned long long)consumed);
-            len -= consumed;
-            if (len > 0) memmove(buf, buf + consumed, len);
         }
 
         close(fd);
+        cb_reset(&recv_cb);
         ATOMIC_SET(g_link_up, 0);
         LOG_WARN("replication: lost connection to master %s:%d, reconnecting", g_master_ip, g_master_port);
         sleep(1);
     }
+    cb_free(&recv_cb);
     return NULL;
 }
 
@@ -612,7 +533,7 @@ int repl_info(char *buf, int size) {
             "slave%d:ip=%s,port=%d,state=%s,snapshot_bytes=%zu,sent_bytes=%llu,"
             "pending_bytes=%zu,writes_during_sync=%llu\r\n",
             k++, s->ip, s->port, s->in_sync ? "sync" : "online", s->snapshot_bytes, ATOMIC_GET(s->sent_bytes),
-            s->pending.len, s->writes_during_sync);
+            cb_len(&s->pending), s->writes_during_sync);
     }
     pthread_mutex_unlock(&g_slaves_lock);
     return n;

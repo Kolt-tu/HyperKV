@@ -15,6 +15,7 @@
 
 #include "server.h"
 #include "log.h"
+#include "kvstore.h"
 #include <arpa/inet.h>
 
 static msg_handler kvs_handler = NULL;
@@ -57,35 +58,14 @@ static void set_nonblock(int fd) {
 }
 
 void conn_buffer_init(struct conn *c) {
-    c->rsize = BUFFER_INITIAL_SIZE;
-    c->rbuffer = (char*)malloc(c->rsize);
-    c->rlength = 0;
-
-    c->wsize = BUFFER_INITIAL_SIZE;
-    c->wbuffer = (char*)malloc(c->wsize);
-    c->wlength = 0;
-    c->wpos = 0;
+    cb_init(&c->rbuf, BUFFER_INITIAL_SIZE);
+    cb_init(&c->wbuf, BUFFER_INITIAL_SIZE);
 }
 
 void conn_buffer_free(struct conn *c) {
-    free(c->rbuffer);
-    free(c->wbuffer);
-    c->rbuffer = NULL;
-    c->wbuffer = NULL;
-    c->rsize = c->rlength = 0;
-    c->wsize = c->wlength = c->wpos = 0;
-}
-
-// 保证 rbuffer 至少还有 needed 字节空闲（大 value 会让 rbuffer 翻倍增长）
-int conn_buffer_resize_read(struct conn *c, int needed) {
-    if (c->rsize - c->rlength >= needed) return 0;
-    int new_size = c->rsize * 2;
-    while (new_size - c->rlength < needed) new_size *= 2;
-    char *p = (char*)realloc(c->rbuffer, new_size);
-    if (!p) return -1;
-    c->rbuffer = p;
-    c->rsize = new_size;
-    return 0;
+    kvs_conn_cleanup(&c->wbuf);
+    cb_free(&c->rbuf);
+    cb_free(&c->wbuf);
 }
 
 static void conn_close(int fd) {
@@ -102,12 +82,11 @@ int event_register(int fd, int event) {
     conn_list[fd].r_action.recv_callback = recv_cb;
     conn_list[fd].send_callback = send_cb;
 
-    if (conn_list[fd].rbuffer == NULL) {
+    if (conn_list[fd].rbuf.chunk_size == 0) {
         conn_buffer_init(&conn_list[fd]);
     } else {
-        conn_list[fd].rlength = 0;
-        conn_list[fd].wlength = 0;
-        conn_list[fd].wpos = 0;
+        cb_reset(&conn_list[fd].rbuf);
+        cb_reset(&conn_list[fd].wbuf);
     }
 
     return set_event(fd, event, 1);
@@ -142,18 +121,46 @@ int accept_cb(int fd) {
 }
 
 
+static int reactor_send_cb(int fd, kvs_chainbuf_t *wbuf) {
+    struct iovec iov[KVS_CB_MAX_IOV];
+    while (cb_len(wbuf) > 0) {
+        size_t iov_bytes = 0;
+        int cnt = cb_peek_iov(wbuf, iov, KVS_CB_MAX_IOV, &iov_bytes);
+        if (cnt <= 0) break;
+
+        ssize_t sent;
+        if (cnt == 1) {
+            sent = send(fd, iov[0].iov_base, iov[0].iov_len, MSG_NOSIGNAL);
+        } else {
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov    = iov;
+            msg.msg_iovlen = (size_t)cnt;
+            sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        }
+        if (sent > 0) {
+            cb_drain(wbuf, (size_t)sent);
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+        return -1;
+    }
+    return 0;
+}
+
 int recv_cb(int fd) {
     struct conn *c = &conn_list[fd];
 
-    // 1. 保证至少有 16KB 空闲再 recv
-    if (conn_buffer_resize_read(c, 16384) < 0) {
+    size_t avail = 0;
+    char *wp = cb_reserve_write(&c->rbuf, 16384, &avail);
+    if (!wp) {
         conn_close(fd);
         return 0;
     }
 
-    // 2. 接在上次没处理完的数据（半包）后面继续收
-    int count = recv(fd, c->rbuffer + c->rlength, c->rsize - c->rlength, 0);
-    if (count == 0) {                 // 对端关闭
+    ssize_t count = recv(fd, wp, avail, 0);
+    if (count == 0) {
         conn_close(fd);
         return 0;
     } else if (count < 0) {
@@ -161,58 +168,46 @@ int recv_cb(int fd) {
         conn_close(fd);
         return 0;
     }
-    c->rlength += count;
+    cb_commit_write(&c->rbuf, (size_t)count);
 
 #if ENABLE_KVSTORE
-    // 3. 解析并执行所有完整命令，回复追加到 wbuffer
-    int consumed = kvs_handler(c->rbuffer, c->rlength, &c->wbuffer, &c->wlength, &c->wsize);
-    if (consumed < 0) {               // 协议错误：尽量把错误信息发出去，然后断开
-        if (c->wlength > c->wpos) send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, 0);
+    int consumed = kvs_handler(&c->rbuf, &c->wbuf);
+    if (consumed < 0) {
+        if (cb_len(&c->wbuf) > 0) reactor_send_cb(fd, &c->wbuf);
         conn_close(fd);
         return 0;
     }
 
-    // 4. 已处理的数据移走，只保留末尾不完整的半包
-    if (consumed > 0) {
-        c->rlength -= consumed;
-        if (c->rlength > 0) memmove(c->rbuffer, c->rbuffer + consumed, c->rlength);
+    if (g_config.persistence == KVS_PERSIST_JOURNAL &&
+        g_config.journal_fsync == JOURNAL_FSYNC_ALWAYS) {
+        kvs_before_sleep();
     }
 #endif
 
-    // 5. 有回复优先尝试直接非阻塞 send，未发完再切到写事件
-    if (c->wlength > c->wpos) {
-        int sent = send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, MSG_NOSIGNAL);
-        if (sent > 0) {
-            c->wpos += sent;
+    if (cb_len(&c->wbuf) > 0) {
+        int rc = reactor_send_cb(fd, &c->wbuf);
+        if (rc < 0) {
+            conn_close(fd);
+            return 0;
         }
-        if (c->wpos >= c->wlength) {
-            c->wlength = 0;
-            c->wpos = 0;
-        } else {
+        if (rc == 1) {
             set_event(fd, EPOLLOUT, 0);
         }
     }
-    return count;
+    return (int)count;
 }
 
 
 int send_cb(int fd) {
     struct conn *c = &conn_list[fd];
 
-    if (c->wlength > c->wpos) {
-        int count = send(fd, c->wbuffer + c->wpos, c->wlength - c->wpos, 0);
-        if (count < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
-            conn_close(fd);
-            return 0;
-        }
-        c->wpos += count;
-        if (c->wpos < c->wlength) return count;   // 没发完（大 value），保持 EPOLLOUT 下次继续
+    int rc = reactor_send_cb(fd, &c->wbuf);
+    if (rc < 0) {
+        conn_close(fd);
+        return 0;
     }
+    if (rc == 1) return 0; /* 仍未发完（大 value），保持 EPOLLOUT */
 
-    // 全部发完：清空发送缓冲区，回到读事件
-    c->wlength = 0;
-    c->wpos = 0;
     set_event(fd, EPOLLIN, 0);
     return 0;
 }

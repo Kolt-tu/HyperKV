@@ -22,16 +22,14 @@
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <ctype.h>
+#include "chainbuf.h"
 
 #define DEFAULT_MASTER_PORT 2000
 #define DEFAULT_SLAVE_IP    "192.168.127.129"
 #define DEFAULT_SLAVE_PORT  2000
 #define DEFAULT_IFACE       "any"
-#define BUFFER_SIZE             65536
-#define EBPF_FLUSH_BATCH_BYTES  65536
-#define EBPF_FLUSH_MAX_DELAY_MS 20
-#define EBPF_COALESCE_US        8000
-#define EBPF_RECV_BATCH         64
+#define BUFFER_SIZE         65536
+#define EBPF_RECV_BATCH     64
 
 static long long ebpf_now_ms(void) {
     struct timespec ts;
@@ -49,29 +47,13 @@ static unsigned long g_stat_replicated = 0;
 static unsigned long g_stat_buffered = 0;
 static unsigned long g_stat_bytes = 0;
 
-/* 老师拓扑图特殊情况状态机：已有数据同步期间的写数据缓存 */
+/* 全量同步窗口期间的增量写缓存（采用链式缓冲区动态扩容） */
 static int g_is_syncing = 0;
-static char *g_sync_buf = NULL;
-static size_t g_sync_buf_len = 0;
-static size_t g_sync_buf_cap = 0;
+static kvs_chainbuf_t g_sync_buf;
 
 static void sig_handler(int sig) {
     (void)sig;
     g_running = 0;
-}
-
-// 缓存追加函数
-static void sync_buf_append(const char *data, size_t len) {
-    if (g_sync_buf_len + len > g_sync_buf_cap) {
-        size_t ncap = g_sync_buf_cap == 0 ? 65536 : g_sync_buf_cap * 2;
-        while (g_sync_buf_len + len > ncap) ncap *= 2;
-        char *p = (char *)realloc(g_sync_buf, ncap);
-        if (!p) return;
-        g_sync_buf = p;
-        g_sync_buf_cap = ncap;
-    }
-    memcpy(g_sync_buf + g_sync_buf_len, data, len);
-    g_sync_buf_len += len;
 }
 
 // BPF 加载包装函数（内核态直滤 PACKET_OUTGOING、非 IPv4/TCP、非目标端口及纯 TCP ACK 等 0 载荷控制包）
@@ -300,6 +282,25 @@ static int send_all_retry(int *slave_fd, const char *slave_ip, int slave_port, c
     return -1;
 }
 
+static ssize_t send_chainbuf_retry(int *slave_fd, const char *slave_ip, int slave_port, kvs_chainbuf_t *cb) {
+    size_t sent_total = 0;
+    struct iovec iov[KVS_CB_MAX_IOV];
+    while (cb_len(cb) > 0) {
+        size_t iov_bytes = 0;
+        int cnt = cb_peek_iov(cb, iov, KVS_CB_MAX_IOV, &iov_bytes);
+        if (cnt <= 0 || iov_bytes == 0) break;
+        for (int i = 0; i < cnt; i++) {
+            if (send_all_retry(slave_fd, slave_ip, slave_port,
+                               (const char *)iov[i].iov_base, iov[i].iov_len) < 0) {
+                return -1;
+            }
+            sent_total += iov[i].iov_len;
+        }
+        cb_drain(cb, iov_bytes);
+    }
+    return (ssize_t)sent_total;
+}
+
 static int connect_to_slave(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -417,15 +418,13 @@ int main(int argc, char *argv[]) {
     }
 
     printf("\033[1;36m================================================================================\033[0m\n");
-    printf("\033[1;37m[READY] Listening for Master write traffic and sync state in kernel space... (Press Ctrl+C to stop)\033[0m\n\n");
+    printf("\033[1;37m[READY] Listening for Master write traffic and sync state in kernel space (immediate forward)...\033[0m\n\n");
 
-    size_t out_cap = EBPF_FLUSH_BATCH_BYTES * 2;
+    cb_init(&g_sync_buf, 65536);
     unsigned char *pkt_bufs = (unsigned char *)malloc((size_t)EBPF_RECV_BATCH * BUFFER_SIZE);
-    char *out_batch = (char *)malloc(out_cap);
-    if (!pkt_bufs || !out_batch) {
+    if (!pkt_bufs) {
         fprintf(stderr, "[FATAL] out of memory in ebpf_sync\n");
-        free(pkt_bufs);
-        free(out_batch);
+        cb_free(&g_sync_buf);
         close(raw_sock);
         close(bpf_fd);
         return 1;
@@ -443,34 +442,15 @@ int main(int argc, char *argv[]) {
         msgs[m].msg_hdr.msg_namelen = sizeof(struct sockaddr_ll);
     }
 
-    size_t out_len = 0;
-    long long last_flush_ms = ebpf_now_ms();
-    int active_burst = 0;
-
     while (g_running) {
-        if (active_burst) {
-            usleep(EBPF_COALESCE_US);
-        } else {
-            fd_set rset;
-            FD_ZERO(&rset);
-            FD_SET(raw_sock, &rset);
-            struct timeval tv = out_len > 0
-                ? (struct timeval){ .tv_sec = 0, .tv_usec = EBPF_FLUSH_MAX_DELAY_MS * 1000 }
-                : (struct timeval){ .tv_sec = 0, .tv_usec = 200000 };
-            int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
-            if (nready == 0) {
-                if (out_len > 0) {
-                    send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                    out_len = 0;
-                    last_flush_ms = ebpf_now_ms();
-                }
-                continue;
-            }
-            if (nready < 0) continue;
-        }
+        fd_set rset;
+        FD_ZERO(&rset);
+        FD_SET(raw_sock, &rset);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+        int nready = select(raw_sock + 1, &rset, NULL, NULL, &tv);
+        if (nready <= 0) continue;
 
-        /* 批量 recvmmsg 排空内核环形缓冲，突发流量下 8ms 合并收割大幅减少进程唤醒 */
-        int got_any = 0;
+        /* 批量 recvmmsg 非阻塞排空内核环形缓冲，不做延时合并，捕获一条立即转发一条 */
         while (g_running) {
             int nmsgs = recvmmsg(raw_sock, msgs, EBPF_RECV_BATCH, MSG_DONTWAIT, NULL);
             if (nmsgs < 0) {
@@ -478,7 +458,6 @@ int main(int argc, char *argv[]) {
                 break; /* EAGAIN / EWOULDBLOCK */
             }
             if (nmsgs == 0) break;
-            got_any = 1;
 
             for (int m = 0; m < nmsgs; m++) {
                 ssize_t n = (ssize_t)msgs[m].msg_len;
@@ -514,11 +493,6 @@ int main(int argc, char *argv[]) {
                 } else {
                     // 探测点 A：探测到 SYNC 指令
                     if (is_sync_start(payload, payload_len)) {
-                        if (out_len > 0) {
-                            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                            out_len = 0;
-                            last_flush_ms = ebpf_now_ms();
-                        }
                         struct timeval now;
                         gettimeofday(&now, NULL);
                         struct tm *tm_info = localtime(&now.tv_sec);
@@ -527,7 +501,7 @@ int main(int argc, char *argv[]) {
                         g_is_syncing = 1;
                         printf("\n\033[1;33m[eBPF State %s.%06ld] >>> Intercepted [SYNC] from Slave -> Entering BUFFERING Mode! <<<\033[0m\n",
                                time_str, now.tv_usec);
-                        printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in memory.\033[0m\n\n");
+                        printf("\033[1;33m  --> All incoming Master writes during full sync will be buffered in chainbuf.\033[0m\n\n");
                         continue;
                     }
 
@@ -541,15 +515,12 @@ int main(int argc, char *argv[]) {
                         g_is_syncing = 0;
                         printf("\n\033[1;32m[eBPF State %s.%06ld] >>> Intercepted [SYNC FINISHED] -> Full Sync Completed! <<<\033[0m\n",
                                time_str, now.tv_usec);
-                        if (g_sync_buf_len > 0) {
+                        if (cb_len(&g_sync_buf) > 0) {
+                            size_t pending_sz = cb_len(&g_sync_buf);
                             printf("\033[1;32m  --> [eBPF Flushing] Flushing %zu buffered bytes to Slave %s:%d...\033[0m\n",
-                                   g_sync_buf_len, slave_ip, slave_port);
-                            if (slave_fd < 0) slave_fd = connect_to_slave(slave_ip, slave_port);
-                            if (slave_fd >= 0) {
-                                ssize_t sent = send(slave_fd, g_sync_buf, g_sync_buf_len, MSG_NOSIGNAL);
-                                printf("  \033[1;34m--> [eBPF Flushed]\033[0m Successfully sent %zd bytes buffered writes to Slave!\n\n", sent);
-                            }
-                            g_sync_buf_len = 0;
+                                   pending_sz, slave_ip, slave_port);
+                            ssize_t sent = send_chainbuf_retry(&slave_fd, slave_ip, slave_port, &g_sync_buf);
+                            printf("  \033[1;34m--> [eBPF Flushed]\033[0m Sent %zd bytes buffered writes to Slave!\n\n", sent);
                         } else {
                             printf("\033[1;32m  --> No writes occurred during sync window. Buffer is clean.\033[0m\n\n");
                         }
@@ -559,57 +530,19 @@ int main(int argc, char *argv[]) {
                     is_write = is_write_command(payload, payload_len);
                 }
 
-                // 探测点 C：转发写操作（SET / DEL / HSET 等）
+                // 探测点 C：转发写操作（不做组提交囤积，捕获一条立即转发一条）
                 if (is_write) {
                     if (g_is_syncing) {
                         g_stat_buffered++;
-                        sync_buf_append(payload, (size_t)payload_len);
+                        cb_append(&g_sync_buf, payload, (size_t)payload_len);
                     } else {
                         g_stat_replicated++;
                         g_stat_bytes += (unsigned long)payload_len;
-                        if (out_len + (size_t)payload_len > out_cap) {
-                            send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                            out_len = 0;
-                            last_flush_ms = ebpf_now_ms();
-                        }
-                        if ((size_t)payload_len <= out_cap) {
-                            memcpy(out_batch + out_len, payload, (size_t)payload_len);
-                            out_len += (size_t)payload_len;
-                            if (out_len >= EBPF_FLUSH_BATCH_BYTES) {
-                                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                                out_len = 0;
-                                last_flush_ms = ebpf_now_ms();
-                            }
-                        } else {
-                            send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
-                            last_flush_ms = ebpf_now_ms();
-                        }
+                        send_all_retry(&slave_fd, slave_ip, slave_port, payload, (size_t)payload_len);
                     }
                 }
             }
         }
-
-        if (!got_any) {
-            active_burst = 0;
-            if (out_len > 0) {
-                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                out_len = 0;
-                last_flush_ms = ebpf_now_ms();
-            }
-        } else {
-            active_burst = 1;
-            if (out_len >= EBPF_FLUSH_BATCH_BYTES ||
-                (out_len > 0 && ebpf_now_ms() - last_flush_ms >= EBPF_FLUSH_MAX_DELAY_MS)) {
-                send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-                out_len = 0;
-                last_flush_ms = ebpf_now_ms();
-            }
-        }
-    }
-
-    if (out_len > 0) {
-        send_all_retry(&slave_fd, slave_ip, slave_port, out_batch, out_len);
-        out_len = 0;
     }
 
     printf("\n\033[1;33m[eBPF Daemon] Shutting down gracefully...\033[0m\n");
@@ -624,9 +557,8 @@ int main(int argc, char *argv[]) {
 
     close(raw_sock);
     close(bpf_fd);
-    if (g_sync_buf) free(g_sync_buf);
+    cb_free(&g_sync_buf);
     free(pkt_bufs);
-    free(out_batch);
 
     printf("\033[1;36m================================================================================\033[0m\n");
     printf("\033[1;32m eBPF Replication Session Summary:\033[0m\n");

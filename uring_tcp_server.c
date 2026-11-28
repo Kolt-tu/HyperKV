@@ -21,10 +21,11 @@ struct conn_info {
 	int event;
 };
 
-// 每个连接独立的收发缓冲区（原来所有连接共用一个 buffer，多个客户端同时连会串数据）
+// 每个连接独立的链式收发缓冲区
 struct uring_conn {
-	char *rbuf;  int rlen;  int rsize;
-	char *wbuf;  int wlen;  int wsize;  int wpos;
+	kvs_chainbuf_t rbuf;
+	kvs_chainbuf_t wbuf;
+	int inited;
 };
 static struct uring_conn uconns[URING_MAX_CONN];
 
@@ -70,18 +71,26 @@ static struct io_uring_sqe *uring_get_sqe_safe(struct io_uring *ring) {
 
 static int set_event(struct io_uring *ring, int sockfd, int event) {
 	struct uring_conn *u = &uconns[sockfd];
+	if (!u->inited) {
+		cb_init(&u->rbuf, BUFFER_INITIAL_SIZE);
+		cb_init(&u->wbuf, BUFFER_INITIAL_SIZE);
+		u->inited = 1;
+	}
+
+	char *recv_ptr = NULL;
+	size_t recv_avail = 0;
+	struct iovec send_iov;
+	size_t send_bytes = 0;
 
 	if (event == EVENT_READ) {
-		if (u->rsize - u->rlen < 16384) {         // 大 value：接收缓冲区翻倍
-			int nsize = u->rsize ? u->rsize * 2 : BUFFER_INITIAL_SIZE;
-			while (nsize - u->rlen < 16384) nsize *= 2;
-			char *p = realloc(u->rbuf, nsize);
-			if (!p) {
-				LOG_ERROR("uring realloc rbuf failed on fd=%d", sockfd);
-				return -1;
-			}
-			u->rbuf = p;
-			u->rsize = nsize;
+		recv_ptr = cb_reserve_write(&u->rbuf, 16384, &recv_avail);
+		if (!recv_ptr) {
+			LOG_ERROR("uring reserve rbuf failed on fd=%d", sockfd);
+			return -1;
+		}
+	} else {
+		if (cb_peek_iov(&u->wbuf, &send_iov, 1, &send_bytes) <= 0 || send_bytes == 0) {
+			return set_event(ring, sockfd, EVENT_READ);
 		}
 	}
 
@@ -93,9 +102,9 @@ static int set_event(struct io_uring *ring, int sockfd, int event) {
 	struct conn_info info = { .fd = sockfd, .event = event };
 
 	if (event == EVENT_READ) {
-		io_uring_prep_recv(sqe, sockfd, u->rbuf + u->rlen, u->rsize - u->rlen, 0);
+		io_uring_prep_recv(sqe, sockfd, recv_ptr, recv_avail, 0);
 	} else {
-		io_uring_prep_send(sqe, sockfd, u->wbuf + u->wpos, u->wlen - u->wpos, 0);
+		io_uring_prep_send(sqe, sockfd, send_iov.iov_base, send_iov.iov_len, MSG_NOSIGNAL);
 	}
 	memcpy(&sqe->user_data, &info, sizeof(struct conn_info));
 	return 0;
@@ -123,8 +132,11 @@ int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr,
 static void uconn_close(int fd) {
 	struct uring_conn *u = &uconns[fd];
 	close(fd);
-	free(u->rbuf);
-	free(u->wbuf);
+	if (u->inited) {
+		kvs_conn_cleanup(&u->wbuf);
+		cb_free(&u->rbuf);
+		cb_free(&u->wbuf);
+	}
 	memset(u, 0, sizeof(*u));
 }
 
@@ -180,20 +192,24 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 
 				struct uring_conn *u = &uconns[result.fd];
 				if (ret <= 0) { uconn_close(result.fd); continue; }
-				u->rlen += ret;
+				cb_commit_write(&u->rbuf, (size_t)ret);
 
-				int consumed = kvs_handler(u->rbuf, u->rlen, &u->wbuf, &u->wlen, &u->wsize);
+				int consumed = kvs_handler(&u->rbuf, &u->wbuf);
 				if (consumed < 0) {
-					if (u->wlen > u->wpos) {
-						ssize_t sr = send(result.fd, u->wbuf + u->wpos, u->wlen - u->wpos, MSG_NOSIGNAL);
-						(void)sr;
+					if (cb_len(&u->wbuf) > 0) {
+						struct iovec iov[KVS_CB_MAX_IOV];
+						int cnt = cb_peek_iov(&u->wbuf, iov, KVS_CB_MAX_IOV, NULL);
+						if (cnt > 0) {
+							struct msghdr msg;
+							memset(&msg, 0, sizeof(msg));
+							msg.msg_iov = iov;
+							msg.msg_iovlen = (size_t)cnt;
+							ssize_t sr = sendmsg(result.fd, &msg, MSG_NOSIGNAL);
+							(void)sr;
+						}
 					}
 					uconn_close(result.fd);
 					continue;
-				}
-				if (consumed > 0) {
-					u->rlen -= consumed;
-					if (u->rlen > 0) memmove(u->rbuf, u->rbuf + consumed, u->rlen);
 				}
 
 				if (g_config.persistence == KVS_PERSIST_JOURNAL &&
@@ -201,7 +217,7 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 					kvs_before_sleep();
 				}
 
-				int ev_rc = (u->wlen > u->wpos)
+				int ev_rc = (cb_len(&u->wbuf) > 0)
 					? set_event(&ring, result.fd, EVENT_WRITE)
 					: set_event(&ring, result.fd, EVENT_READ);
 				if (ev_rc < 0) { uconn_close(result.fd); }
@@ -209,14 +225,16 @@ int uring_main(const char *ip, unsigned short port, msg_handler handler) {
 			} else if (result.event == EVENT_WRITE) {
 
 				struct uring_conn *u = &uconns[result.fd];
-				if (ret < 0) { uconn_close(result.fd); continue; }
-				u->wpos += ret;
-				if (u->wpos < u->wlen) {                // 没发完，继续发
+				if (ret == -EAGAIN || ret == -EINTR) {
 					if (set_event(&ring, result.fd, EVENT_WRITE) < 0) { uconn_close(result.fd); }
-				} else {
-					u->wlen = u->wpos = 0;
-					if (set_event(&ring, result.fd, EVENT_READ) < 0) { uconn_close(result.fd); }
+					continue;
 				}
+				if (ret < 0) { uconn_close(result.fd); continue; }
+				cb_drain(&u->wbuf, (size_t)ret);
+				int ev_rc = (cb_len(&u->wbuf) > 0)
+					? set_event(&ring, result.fd, EVENT_WRITE)
+					: set_event(&ring, result.fd, EVENT_READ);
+				if (ev_rc < 0) { uconn_close(result.fd); }
 			}
 		}
 
